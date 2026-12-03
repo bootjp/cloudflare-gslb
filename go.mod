@@ -3,7 +3,7 @@ module github.com/bootjp/cloudflare-gslb
 go 1.26.0
 
 require (
-	github.com/cloudflare/cloudflare-go/v7 v7.15.0
+	github.com/cloudflare/cloudflare-go/v7 v7.16.0
 	github.com/cockroachdb/errors v1.14.0
 	golang.org/x/net v0.63.0
 	gopkg.in/yaml.v3 v3.0.1
