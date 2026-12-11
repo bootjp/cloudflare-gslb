@@ -100,7 +100,11 @@ func openWeb(ctx context.Context, address string, dryRun bool, records []priorit
 	if address == "" {
 		return nil, nil, nil
 	}
-	handler, err := webui.New(store, records, os.Getenv("GSLB_WEB_PASSWORD"), dryRun)
+	auth, err := webui.FromEnvironment(address)
+	if err != nil {
+		return nil, nil, err
+	}
+	handler, err := webui.New(store, records, auth, dryRun)
 	if err != nil {
 		return nil, nil, err
 	}

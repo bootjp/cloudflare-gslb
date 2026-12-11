@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/bootjp/cloudflare-gslb/config"
@@ -18,6 +19,7 @@ const databaseEnv = "GSLB_POSTGRES_DSN"
 type State struct {
 	Revision    int64
 	Order       []int
+	Paused      []string
 	fingerprint string
 }
 
@@ -70,11 +72,37 @@ func initialize(ctx context.Context, db *sql.DB) error {
 			record_id text PRIMARY KEY,
 			revision bigint NOT NULL DEFAULT 0,
 			fingerprint text NOT NULL DEFAULT '',
-			group_order jsonb NOT NULL DEFAULT 'null'
+			group_order jsonb NOT NULL DEFAULT 'null',
+ paused_targets jsonb NOT NULL DEFAULT '[]'
 		)`); err != nil {
 		return err
 	}
+	if err := migratePausedTargets(ctx, tx); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS gslb_withdrawn_cnames (record_id text PRIMARY KEY)`); err != nil {
+		return err
+	}
+
 	return tx.Commit()
+}
+
+func migratePausedTargets(ctx context.Context, tx *sql.Tx) error {
+	var exists bool
+	if err := tx.QueryRowContext(ctx, `
+		SELECT EXISTS (SELECT 1 FROM pg_attribute
+			WHERE attrelid = 'gslb_priority_overrides'::regclass
+			AND attname = 'paused_targets' AND NOT attisdropped)`).Scan(&exists); err != nil {
+		return err
+	}
+	if exists {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, `
+		ALTER TABLE gslb_priority_overrides
+		ADD COLUMN paused_targets jsonb NOT NULL DEFAULT '[]'`)
+	return err
 }
 
 func (s *Store) Close() error {
@@ -83,11 +111,14 @@ func (s *Store) Close() error {
 
 func scanState(row *sql.Row) (State, error) {
 	var state State
-	var order []byte
-	if err := row.Scan(&state.Revision, &state.fingerprint, &order); err != nil {
+	var order, paused []byte
+	if err := row.Scan(&state.Revision, &state.fingerprint, &order, &paused); err != nil {
 		return State{}, err
 	}
 	if err := json.Unmarshal(order, &state.Order); err != nil {
+		return State{}, err
+	}
+	if err := json.Unmarshal(paused, &state.Paused); err != nil {
 		return State{}, err
 	}
 	return state, nil
@@ -95,7 +126,7 @@ func scanState(row *sql.Row) (State, error) {
 
 func (s *Store) Read(ctx context.Context, record Record) (State, error) {
 	state, err := scanState(s.db.QueryRowContext(ctx, `
-		SELECT revision, fingerprint, group_order
+		SELECT revision, fingerprint, group_order, paused_targets
 		FROM gslb_priority_overrides WHERE record_id = $1`, record.ID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return State{}, nil
@@ -137,6 +168,52 @@ func (s *Store) Save(ctx context.Context, record Record, revision int64, order [
 	})
 }
 
+func (s *Store) SetPaused(ctx context.Context, record Record, revision int64, target string, paused bool) error {
+	if !record.HasTarget(target) {
+		return ErrInvalidTarget
+	}
+	target = TargetKey(record.Origin.RecordType, target)
+	return s.withLockedRecord(ctx, record, func(tx *sql.Tx, state State) error {
+		if revision != state.Revision {
+			return ErrConflict
+		}
+		index := slices.Index(state.Paused, target)
+		switch {
+		case paused && index < 0:
+			state.Paused = append(state.Paused, target)
+		case !paused && index >= 0:
+			state.Paused = slices.Delete(state.Paused, index, index+1)
+		default:
+			return nil
+		}
+		encoded, err := json.Marshal(state.Paused)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `
+			UPDATE gslb_priority_overrides SET revision = revision + 1, paused_targets = $2
+			WHERE record_id = $1`, record.ID, string(encoded))
+		return err
+	})
+}
+
+// These writes are committed separately from the record lock. The marker must
+// survive a crash between deleting a managed CNAME and finishing its check.
+func (s *Store) SetCNAMEWithdrawn(ctx context.Context, record Record, withdrawn bool) error {
+	if withdrawn {
+		_, err := s.db.ExecContext(ctx, `INSERT INTO gslb_withdrawn_cnames VALUES ($1) ON CONFLICT DO NOTHING`, record.ID)
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, `DELETE FROM gslb_withdrawn_cnames WHERE record_id = $1`, record.ID)
+	return err
+}
+
+func (s *Store) CNAMEWithdrawn(ctx context.Context, record Record) (bool, error) {
+	var withdrawn bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM gslb_withdrawn_cnames WHERE record_id = $1)`, record.ID).Scan(&withdrawn)
+	return withdrawn, err
+}
+
 func (s *Store) withLockedRecord(ctx context.Context, record Record, action func(*sql.Tx, State) error) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -149,7 +226,7 @@ func (s *Store) withLockedRecord(ctx context.Context, record Record, action func
 		return err
 	}
 	state, err := scanState(tx.QueryRowContext(ctx, `
-		SELECT revision, fingerprint, group_order
+		SELECT revision, fingerprint, group_order, paused_targets
 		FROM gslb_priority_overrides WHERE record_id = $1 FOR UPDATE`, record.ID))
 	if err != nil {
 		return err

@@ -437,20 +437,20 @@ Set `shared_priorities: true` at the top level of your YAML configuration
 and every oneshot job that manages the same records. Use the same PostgreSQL
 database and schema, and the same record and candidate configuration, for
 all instances. The application creates `gslb_priority_overrides` on startup.
-The database role needs permission to create the table and to select, insert,
-and update its rows. Use a connection string such as
+The same schema also stores which CNAMEs were withdrawn for maintenance.
+The database role needs permission to create and migrate the tables and to
+select, insert, update, and delete their rows. Use a connection string such as
 `postgres://gslb@db.example.net/gslb?sslmode=verify-full&connect_timeout=5`,
 providing any credentials through your deployment's secret store.
 
-Set `GSLB_WEB_PASSWORD` for the web process. Start the daemon with the Web UI:
+Start the daemon with the Web UI:
 
 ```bash
 ./gslb -config config.yaml -web-listen 127.0.0.1:8080
 ```
 
-Open `http://127.0.0.1:8080` and sign in with the username `admin` and the
-configured password. Use HTTPS through a reverse proxy when accessing the
-UI remotely. If a scheduler already runs oneshot, run the UI by itself:
+Open `http://127.0.0.1:8080`. Without OAuth, the UI allows only local access.
+If a scheduler already runs oneshot, run the UI by itself:
 
 ```bash
 ./gslb -config config.yaml -web-listen 127.0.0.1:8080 -web-only
@@ -466,10 +466,38 @@ healthy current group may stay selected after a reset. To move traffic
 back first, put the desired group at the top, save, and let a check switch DNS
 before resetting.
 
+Use **一時停止** next to an individual IP address or CNAME destination to
+exclude it from selection, and **再開** to make it eligible again. Pausing
+takes effect when the next DNS check reconciles the record. If no healthy
+replacement is available, the check withdraws the paused value anyway. This
+can leave the name without a record of that type until a healthy candidate
+becomes eligible. Cached DNS answers and existing connections can still be
+used by clients. Pauses survive priority resets and process restarts.
+Upgrade all daemon and oneshot instances that manage these records before
+using pauses.
+
 PostgreSQL serializes saves and checks for the same record. If the database
 cannot be reached, checks with shared priorities enabled stop before reading
-or updating Cloudflare DNS. If configured groups change while an override is
-active, that record stops reconciling until the override is reset in the UI.
+or updating Cloudflare DNS. If a saved order no longer matches the configured
+groups, reset the order in the UI. Active pauses still apply using the
+configured order until the override is reset.
+
+#### Optional GitHub OAuth
+
+Register a GitHub OAuth App with the Web UI URL as its homepage and
+`https://gslb.example.net/auth/github/callback` as its authorization
+callback URL. Set these variables on the web process:
+
+- `GSLB_GITHUB_CLIENT_ID`
+- `GSLB_GITHUB_CLIENT_SECRET`
+- `GSLB_GITHUB_CALLBACK_URL` with the exact registered callback URL
+- `GSLB_GITHUB_ALLOWED_IDS` with comma-separated numeric GitHub account IDs
+  (for example, use `gh api user --jq .id` to find your own ID)
+
+For remote use, serve the UI through an HTTPS reverse proxy that preserves
+the public Host header. A local OAuth callback can use HTTP on a loopback
+address. The application uses GitHub only to verify the operator's identity
+and keeps its own eight-hour session cookie.
 
 ### Docker Usage
 

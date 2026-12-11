@@ -6,6 +6,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -252,9 +253,12 @@ func (s *Service) reconcileOrigin(ctx context.Context, origin config.OriginConfi
 	err := s.priorityStore.WithOrder(ctx, record, func(state priority.State) error {
 		effective, err := record.Apply(state)
 		if err != nil {
-			return err
+			if len(state.Paused) == 0 {
+				return err
+			}
+			log.Printf("Cannot apply order for %s: %v; applying maintenance stops using configured order", origin.Name, err)
 		}
-		return s.checkOrigin(ctx, effective, checker)
+		return s.checkMaintenance(ctx, record, effective, state, checker)
 	})
 	if err != nil {
 		return fmt.Errorf("reconcile %s with shared priorities: %w", origin.Name, err)
@@ -263,6 +267,10 @@ func (s *Service) reconcileOrigin(ctx context.Context, origin config.OriginConfi
 }
 
 func (s *Service) checkIPOrigin(ctx context.Context, origin config.OriginConfig, checker healthcheck.Checker) {
+	s.checkIPCandidates(ctx, origin, checker, nil)
+}
+
+func (s *Service) checkIPCandidates(ctx context.Context, origin config.OriginConfig, checker healthcheck.Checker, paused func(string) bool) {
 
 	log.Printf("Checking origin: %s (%s)", origin.Name, origin.RecordType)
 
@@ -287,18 +295,7 @@ func (s *Service) checkIPOrigin(ctx context.Context, origin config.OriginConfig,
 
 	currentIPs := collectRecordIPs(records)
 
-	currentPriority := status.CurrentPriority
-	currentPrioritySet := status.Initialized
-
-	if detectedPriority, ok := detectCurrentPriority(priorityLevels, currentIPs); ok {
-		currentPriority = detectedPriority
-		currentPrioritySet = true
-	}
-
-	if !currentPrioritySet {
-		currentPriority = maxPriority
-		currentPrioritySet = true
-	}
+	currentPriority, currentPrioritySet := currentIPPriority(priorityLevels, currentIPs, status, paused)
 
 	selectedPriority, selectedIPs, failures, ok := s.selectPriorityLevel(origin, checker, priorityLevels, currentPriority, currentPrioritySet)
 	if !ok {
@@ -331,6 +328,19 @@ func (s *Service) checkIPOrigin(ctx context.Context, origin config.OriginConfig,
 
 	failures = failuresForChange(failures, currentIPs, selectedIPs, currentPriority, selectedPriority)
 	s.sendNotifications(origin, currentIPs, selectedIPs, reason, isPriorityIP, isFailoverIP, currentPriority, selectedPriority, maxPriority, failures)
+}
+
+func currentIPPriority(levels []config.PriorityLevel, currentIPs []string, status *OriginStatus, paused func(string) bool) (int, bool) {
+	if paused != nil && (len(currentIPs) == 0 || slices.ContainsFunc(currentIPs, paused)) {
+		return levels[0].Priority, false
+	}
+	if detected, ok := detectCurrentPriority(levels, currentIPs); ok {
+		return detected, true
+	}
+	if status.Initialized {
+		return status.CurrentPriority, true
+	}
+	return levels[0].Priority, true
 }
 
 func failuresForChange(failures []notifier.HealthCheckFailure, currentIPs, selectedIPs []string, currentPriority, selectedPriority int) []notifier.HealthCheckFailure {

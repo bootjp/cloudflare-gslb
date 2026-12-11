@@ -31,3 +31,9 @@ button:hover:not(:disabled) { border-color: #176254; }
 .primary { background: #176254; color: #fff; border-color: #176254; }
 button:disabled { opacity: .48; cursor: default; }
 .actions:empty { display: none; }
+
+.targets { flex-direction: column; align-items: flex-start; }
+.target { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.target button { font-size: 13px; padding: 2px 7px; }
+.pause, .paused { color: #8e2921; }
+.paused { background: #ffe9e6; padding: 2px 7px; border-radius: 4px; font-size: 13px; }

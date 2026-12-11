@@ -4,15 +4,14 @@ package webui
 import (
 	"context"
 	"crypto/hmac"
-	"crypto/sha256"
-	"crypto/subtle"
+	"crypto/rand"
 	"embed"
-	"encoding/hex"
 	"errors"
 	"html/template"
 	"log"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/bootjp/cloudflare-gslb/pkg/priority"
@@ -21,7 +20,11 @@ import (
 //go:embed index.html style.css order.js
 var assets embed.FS
 
-const resetAction = "reset"
+const (
+	resetAction  = "reset"
+	pauseAction  = "pause"
+	resumeAction = "resume"
+)
 
 var index = template.Must(template.ParseFS(assets, "index.html"))
 
@@ -47,16 +50,17 @@ type page struct {
 	Message string
 }
 
-func New(store *priority.Store, records []priority.Record, password string, dryRun bool) (http.Handler, error) {
-	if store == nil || password == "" {
-		return nil, errors.New("web UI requires PostgreSQL and GSLB_WEB_PASSWORD")
+func New(store *priority.Store, records []priority.Record, auth *githubAuth, dryRun bool) (http.Handler, error) {
+	if store == nil {
+		return nil, errors.New("web UI requires PostgreSQL")
 	}
-	digest := sha256.Sum256([]byte(password))
-	token := hmac.New(sha256.New, []byte(password))
-	token.Write([]byte("cloudflare-gslb priority order form"))
+	csrf := rand.Text()
+	if auth != nil {
+		csrf = auth.signature("gslb_csrf", auth.id)
+	}
 	app := &application{
 		store: store, records: records, byID: make(map[string]priority.Record, len(records)),
-		csrf: hex.EncodeToString(token.Sum(nil)), dryRun: dryRun,
+		csrf: csrf, dryRun: dryRun,
 	}
 	for _, record := range records {
 		app.byID[record.ID] = record
@@ -67,18 +71,12 @@ func New(store *priority.Store, records []priority.Record, password string, dryR
 	files := http.FileServerFS(assets)
 	mux.Handle("GET /style.css", files)
 	mux.Handle("GET /order.js", files)
-	protected := http.NewCrossOriginProtection().Handler(mux)
+	protected := auth.guard(http.NewCrossOriginProtection().Handler(mux))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'self'; script-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		username, supplied, ok := r.BasicAuth()
-		actual := sha256.Sum256([]byte(supplied))
-		if !ok || username != "admin" || subtle.ConstantTimeCompare(actual[:], digest[:]) != 1 {
-			w.Header().Set("WWW-Authenticate", `Basic realm="GSLB", charset="UTF-8"`)
-			http.Error(w, "Authentication required.", http.StatusUnauthorized)
-			return
-		}
+		w.Header().Set("Referrer-Policy", "no-referrer")
 		protected.ServeHTTP(w, r)
 	}), nil
 }
@@ -88,6 +86,10 @@ func (a *application) show(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Query().Get("result") {
 	case "saved":
 		message = "優先順位を保存しました。次のヘルスチェックから使われます。"
+	case pauseAction:
+		message = "一時停止を保存しました。次回の DNS 更新からこの候補は除外されます。"
+	case resumeAction:
+		message = "一時停止を解除しました。次回のヘルスチェックから選択対象になります。"
 	case resetAction:
 		message = "設定ファイルの優先順位に戻しました。"
 	}
@@ -137,6 +139,7 @@ type change struct {
 	revision int64
 	order    []int
 	result   string
+	target   string
 }
 
 func (a *application) parseChange(r *http.Request, record priority.Record) (change, error) {
@@ -150,7 +153,18 @@ func (a *application) parseChange(r *http.Request, record priority.Record) (chan
 	if err != nil || revision < 0 {
 		return change{}, errors.New("invalid revision")
 	}
-	switch r.PostForm.Get("action") {
+	return parseAction(r, record, revision)
+}
+
+func parseAction(r *http.Request, record priority.Record, revision int64) (change, error) {
+	action := r.PostForm.Get("action")
+	if operation, target, ok := strings.Cut(action, ":"); ok && (operation == pauseAction || operation == resumeAction) {
+		if !record.HasTarget(target) {
+			return change{}, priority.ErrInvalidTarget
+		}
+		return change{revision: revision, result: operation, target: target}, nil
+	}
+	switch action {
 	case resetAction:
 		return change{revision: revision, result: resetAction}, nil
 	case "save":
@@ -190,7 +204,11 @@ func (a *application) update(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 	defer cancel()
-	err = a.store.Save(ctx, record, change.revision, change.order)
+	if change.target != "" {
+		err = a.store.SetPaused(ctx, record, change.revision, change.target, change.result == pauseAction)
+	} else {
+		err = a.store.Save(ctx, record, change.revision, change.order)
+	}
 	switch {
 	case err == nil:
 		http.Redirect(w, r, "/?result="+change.result+"#record-"+record.ID, http.StatusSeeOther)

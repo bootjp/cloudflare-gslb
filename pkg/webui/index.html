@@ -12,7 +12,7 @@
     <header>
       <p class="brand">Cloudflare GSLB</p>
       <h1>優先順位</h1>
-      <p>上から順にヘルスチェックを行い、最初に正常と判定されたグループを採用します。</p>
+      <p>一時停止した候補を除き、上から順にヘルスチェックを行います。停止した候補は、代わりの正常な候補がない場合も DNS から外れます。</p>
     </header>
     {{if .DryRun}}<p class="notice">ドライラン設定です。この設定を使う実行では DNS を更新しません。</p>{{end}}
     {{if .Message}}<p class="notice" role="status">{{.Message}}</p>{{end}}
@@ -26,16 +26,29 @@
         </div>
         <span class="mode {{if .State.Order}}override{{end}}">{{if .State.Order}}手動設定{{else}}設定ファイル{{end}}</span>
       </div>
-      {{if .NeedsReset}}<p class="notice">候補構成が変わったため DNS 更新を停止しています。設定ファイルの順序に戻すと再開できます。</p>{{end}}
+      {{if .NeedsReset}}<p class="notice">候補構成が変わったため保存済みの順序を適用できません。設定ファイルの順序に戻してください。一時停止は引き続き有効です。</p>{{end}}
       <form method="post" action="/records/{{.Record.ID}}">
         <input type="hidden" name="csrf" value="{{$.CSRF}}">
         <input type="hidden" name="revision" value="{{.State.Revision}}">
         <ol>
+          {{$card := .}}
           {{range .Groups}}
           <li>
             <div class="group">
               {{if .Name}}<strong>{{.Name}}</strong>{{end}}
-              <span class="targets">{{range .Targets}}<code>{{.}}</code>{{end}}</span>
+              <span class="targets">
+                {{range .Targets}}
+                <span class="target">
+                  <code>{{.}}</code>
+                  {{if $card.State.IsPaused $card.Record.Origin.RecordType .}}
+                  <span class="paused">停止中</span>
+                  <button name="action" value="resume:{{.}}" aria-label="{{.}} を再開">再開</button>
+                  {{else}}
+                  <button class="pause" name="action" value="pause:{{.}}" aria-label="{{.}} を一時停止">一時停止</button>
+                  {{end}}
+                </span>
+                {{end}}
+              </span>
             </div>
             <input type="hidden" name="group" value="{{.Priority}}">
             <div class="moves">

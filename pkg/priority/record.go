@@ -8,12 +8,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"slices"
 
 	"github.com/bootjp/cloudflare-gslb/config"
 )
 
 var (
+	ErrInvalidTarget = errors.New("target is not configured for this record")
 	ErrConflict      = errors.New("priority order changed in another session")
 	ErrInvalidOrder  = errors.New("order must contain every configured group exactly once")
 	ErrConfigChanged = errors.New("configured groups changed since the override was saved")
@@ -129,4 +131,30 @@ func (r Record) Apply(state State) (config.OriginConfig, error) {
 		target.Priority = ranks[target.Priority]
 	}
 	return origin, nil
+}
+
+func TargetKey(recordType, target string) string {
+	if recordType == "CNAME" {
+		return config.CanonicalDNSName(target)
+	}
+	if address, err := netip.ParseAddr(target); err == nil {
+		return address.Unmap().String()
+	}
+	return target
+}
+
+func (r Record) HasTarget(target string) bool {
+	key := TargetKey(r.Origin.RecordType, target)
+	for _, group := range r.Groups {
+		for _, candidate := range group.Targets {
+			if key == TargetKey(r.Origin.RecordType, candidate) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s State) IsPaused(recordType, target string) bool {
+	return slices.Contains(s.Paused, TargetKey(recordType, target))
 }

@@ -2,6 +2,7 @@ package gslb
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -47,6 +48,9 @@ func TestWebPriorityReachesDNSCheck(t *testing.T) {
 
 	current := origin.CNAMETargets[0].Target
 	dnsMock.GetDNSRecordsFunc = func(context.Context, string, string) ([]dns.RecordResponse, error) {
+		if current == "" {
+			return nil, nil
+		}
 		return []dns.RecordResponse{{ID: "record", Type: dns.RecordResponseTypeCNAME, Content: current}}, nil
 	}
 	dnsMock.UpdateDNSRecordFunc = func(_ context.Context, id, _, _ string, value string) (dns.RecordResponse, error) {
@@ -55,14 +59,14 @@ func TestWebPriorityReachesDNSCheck(t *testing.T) {
 	}
 	checker := hcmock.NewCheckerMock(func(string) error { return nil })
 
-	const password = "test operator password"
-	handler, err := webui.New(webStore, records, password, false)
+	handler, err := webui.New(webStore, records, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	request := func(method, path string, form url.Values) *httptest.ResponseRecorder {
 		r := httptest.NewRequest(method, path, strings.NewReader(form.Encode()))
-		r.SetBasicAuth("admin", password)
+		r.Host = "127.0.0.1:8080"
+		r.RemoteAddr = "127.0.0.1:45000"
 		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		response := httptest.NewRecorder()
 		handler.ServeHTTP(response, r)
@@ -108,6 +112,41 @@ func TestWebPriorityReachesDNSCheck(t *testing.T) {
 	state, err := checkStore.Read(ctx, record)
 	if err != nil || state.Order != nil {
 		t.Fatalf("reset not visible to check process: %+v, %v", state, err)
+	}
+	backup := origin.CNAMETargets[1]
+	updatePause := func(action string) {
+		t.Helper()
+		page = request(http.MethodGet, "/", nil)
+		values.Set("revision", field("revision"))
+		values.Set("action", action+":"+backup.Target)
+		if response := request(http.MethodPost, path, values); response.Code != http.StatusSeeOther {
+			t.Fatalf("%s status = %d, body = %s", action, response.Code, response.Body)
+		}
+	}
+	dnsMock.DeleteDNSRecordFunc = func(_ context.Context, id string) error {
+		if id != "record" {
+			return errors.New("unexpected DNS record ID")
+		}
+		current = ""
+		return nil
+	}
+	dnsMock.CreateDNSRecordFunc = func(_ context.Context, _, _, value string) (dns.RecordResponse, error) {
+		current = value
+		return dns.RecordResponse{ID: "record", Type: dns.RecordResponseTypeCNAME, Content: value}, nil
+	}
+	updatePause("pause")
+	failingAlternative := hcmock.NewCheckerMock(func(probe string) error {
+		if probe == backup.ProbeURL {
+			t.Error("paused destination was probed")
+		}
+		return errors.New("unhealthy alternative")
+	})
+	if err := s.reconcileOrigin(ctx, origin, failingAlternative); err != nil || current != "" {
+		t.Fatalf("paused CNAME remained published: %q, %v", current, err)
+	}
+	updatePause("resume")
+	if err := s.reconcileOrigin(ctx, origin, checker); err != nil || current != origin.CNAMETargets[0].Target {
+		t.Fatalf("withdrawn CNAME was not restored: %q, %v", current, err)
 	}
 	if err := checkStore.Close(); err != nil {
 		t.Fatal(err)
