@@ -2,6 +2,7 @@ package cloudflare
 
 import (
 	"context"
+	"slices"
 	"strconv"
 	"time"
 
@@ -61,12 +62,15 @@ func (c *DNSClient) GetDNSRecords(ctx context.Context, name, recordType string) 
 		Type: cf.F(dns.RecordListParamsType(recordType)),
 	}
 
-	var records []dns.RecordResponse
+	var records, previous []dns.RecordResponse
 	for page := int64(1); ; page++ {
 		params.Page = cf.F(float64(page))
 		result, err := c.api.List(ctx, params)
 		if err != nil {
 			return nil, errors.WithStack(err)
+		}
+		if sameDNSPage(previous, result.Result) {
+			return nil, errors.New("Cloudflare returned the same DNS page twice")
 		}
 		records = append(records, result.Result...)
 		// Keep the original context for every page. The SDK page helper uses
@@ -74,7 +78,14 @@ func (c *DNSClient) GetDNSRecords(ctx context.Context, name, recordType string) 
 		if lastDNSPage(page, result) {
 			return records, nil
 		}
+		previous = result.Result
 	}
+}
+
+func sameDNSPage(previous, current []dns.RecordResponse) bool {
+	return len(current) > 0 && slices.EqualFunc(previous, current, func(a, b dns.RecordResponse) bool {
+		return a.ID == b.ID && a.Content == b.Content
+	})
 }
 
 func lastDNSPage(page int64, result *pagination.V4PagePaginationArray[dns.RecordResponse]) bool {
@@ -82,7 +93,9 @@ func lastDNSPage(page int64, result *pagination.V4PagePaginationArray[dns.Record
 	if total, err := strconv.ParseInt(info.JSON.ExtraFields["total_pages"].Raw(), 10, 64); err == nil && total > 0 {
 		return page >= total
 	}
-	return info.PerPage == 0 || int64(len(result.Result)) < info.PerPage
+	// Without page metadata, a short page does not prove that the listing is
+	// complete. Continue with the explicit page parameter until an empty page.
+	return len(result.Result) == 0 || (info.PerPage > 0 && int64(len(result.Result)) < info.PerPage)
 }
 
 func (c *DNSClient) DeleteDNSRecord(ctx context.Context, recordID string) error {

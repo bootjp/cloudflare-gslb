@@ -43,6 +43,9 @@ func (s *Service) checkIPWithMaintenance(ctx context.Context, origin config.Orig
 	// Prefer a healthy replacement before withdrawing anything. Even if every
 	// replacement is unhealthy or DNS replacement fails, remove paused values.
 	s.checkIPCandidates(ctx, origin, checker, paused)
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
 	client := s.getDNSClientForOrigin(origin)
 	records, err := client.GetDNSRecords(ctx, origin.Name, origin.RecordType)
 	if err != nil {

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"sync/atomic"
 	"testing"
 
 	cf "github.com/cloudflare/cloudflare-go/v7"
@@ -83,5 +84,66 @@ func TestReplaceRecordsChecksLockBeforeEveryWrite(t *testing.T) {
 	err := client.ReplaceRecords(ctx, "www.example.com", "A", []string{"192.0.2.1", "192.0.2.2"})
 	if !errors.Is(err, lost) || writes != 1 || checks != 2 {
 		t.Fatalf("writes=%d guard calls=%d error=%v", writes, checks, err)
+	}
+}
+
+func TestGetDNSRecordsContinuesWithoutPageMetadata(t *testing.T) {
+	for _, repeats := range []bool{false, true} {
+		t.Run(fmt.Sprintf("repeats=%t", repeats), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Query().Get("page") {
+				case "1":
+					fmt.Fprint(w, `{"success":true,"result":[{"id":"first","content":"192.0.2.1"}]}`)
+				case "2":
+					if repeats {
+						fmt.Fprint(w, `{"success":true,"result":[{"id":"first","content":"192.0.2.1"}]}`)
+						return
+					}
+					fmt.Fprint(w, `{"success":true,"result":[{"id":"paused","content":"192.0.2.2"}]}`)
+				case "3":
+					if repeats {
+						t.Error("repeated page did not stop the read")
+					}
+					fmt.Fprint(w, `{"success":true,"result":[]}`)
+				default:
+					t.Error("unexpected DNS list page")
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			defer srv.Close()
+			api := cf.NewClient(option.WithAPIToken("test"), option.WithBaseURL(srv.URL+"/"), option.WithMaxRetries(0))
+			client := &DNSClient{api: api.DNS.Records, zoneID: "zone"}
+			records, err := client.GetDNSRecords(context.Background(), "www.example.com", "A")
+			if repeats {
+				if err == nil || len(records) != 0 {
+					t.Fatalf("incomplete records returned: %v, %v", records, err)
+				}
+				return
+			}
+			if err != nil || len(records) != 2 || records[1].ID != "paused" {
+				t.Fatalf("later page missing: %v, %v", records, err)
+			}
+		})
+	}
+}
+
+func TestGuardedDNSWriteDoesNotFollowRedirect(t *testing.T) {
+	var redirected atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/redirected" {
+			redirected.Store(true)
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		http.Redirect(w, r, "/redirected", http.StatusTemporaryRedirect)
+	}))
+	defer srv.Close()
+	api := cf.NewClient(option.WithAPIToken("test"), option.WithBaseURL(srv.URL+"/"))
+	client := &DNSClient{api: api.DNS.Records, zoneID: "zone"}
+	ctx := WithMutationGuard(context.Background(), func(context.Context) error { return nil })
+	err := client.DeleteDNSRecord(ctx, "paused")
+	if !errors.Is(err, errMutationRedirect) || redirected.Load() {
+		t.Fatalf("redirected = %t, error = %v", redirected.Load(), err)
 	}
 }

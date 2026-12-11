@@ -134,14 +134,7 @@ func selectCNAMETarget(ctx context.Context, origin config.OriginConfig, checker 
 		if !origin.ReturnToPriority && currentSet && group.Priority > currentPriority {
 			continue
 		}
-		var err error
-		if contextual, ok := checker.(interface {
-			CheckContext(context.Context, string) error
-		}); ok {
-			err = contextual.CheckContext(ctx, group.ProbeURL)
-		} else {
-			err = checker.Check(group.ProbeURL)
-		}
+		err := healthcheck.CheckContext(ctx, checker, group.ProbeURL)
 		if err == nil {
 			return group, failures, nil
 		}

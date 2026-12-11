@@ -30,7 +30,13 @@ func run(path string, dryRun bool) error {
 	}
 	cfg.DryRun = cfg.DryRun || dryRun
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
+	// Let a second interrupt use the default signal behavior while the first
+	// cancels the active checks and closes the priority store.
+	restore := context.AfterFunc(ctx, stop)
+	defer func() {
+		restore()
+		stop()
+	}()
 
 	store, records, err := priority.OpenConfigured(ctx, cfg)
 	if err != nil {

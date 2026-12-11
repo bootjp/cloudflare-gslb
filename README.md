@@ -482,8 +482,10 @@ Cloudflare write and cancels its requests when it detects a lost transaction.
 Cloudflare may already have accepted a request that was in flight when the
 transaction was lost; the next check reconciles its result.
 
-If a saved order no longer matches the configured groups, reset the order in the UI. Active pauses still apply using the
-configured order until the override is reset.
+If a saved order no longer matches the configured groups, reset the order in
+the UI. With no paused targets, health checks and failover for that record
+stop until the order is reset. If targets are paused, checks continue with
+the configured order and keep those targets excluded.
 
 #### Optional GitHub OAuth
 

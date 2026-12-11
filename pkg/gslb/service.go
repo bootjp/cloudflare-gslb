@@ -233,7 +233,7 @@ func (s *Service) checkOrigin(ctx context.Context, origin config.OriginConfig, c
 		return s.checkCNAMEOrigin(ctx, origin, checker)
 	}
 	s.checkIPOrigin(ctx, origin, checker)
-	return nil
+	return context.Cause(ctx)
 }
 
 func recordKey(origin config.OriginConfig) [3]string {
@@ -243,6 +243,9 @@ func recordKey(origin config.OriginConfig) [3]string {
 func (s *Service) reconcileOrigin(ctx context.Context, origin config.OriginConfig, checker healthcheck.Checker) error {
 	s.checkMutex.Lock()
 	defer s.checkMutex.Unlock()
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
 	if s.priorityStore == nil {
 		return s.checkOrigin(ctx, origin, checker)
 	}
@@ -297,7 +300,10 @@ func (s *Service) checkIPCandidates(ctx context.Context, origin config.OriginCon
 
 	currentPriority, currentPrioritySet := currentIPPriority(priorityLevels, currentIPs, status, paused)
 
-	selectedPriority, selectedIPs, failures, ok := s.selectPriorityLevel(origin, checker, priorityLevels, currentPriority, currentPrioritySet)
+	selectedPriority, selectedIPs, failures, ok := s.selectPriorityLevel(ctx, origin, checker, priorityLevels, currentPriority, currentPrioritySet)
+	if ctx.Err() != nil {
+		return
+	}
 	if !ok {
 		log.Printf("No healthy IPs available for %s", origin.Name)
 		s.updateOriginStatus(originKey, currentPriority, currentIPs, currentPrioritySet)
@@ -381,14 +387,17 @@ func (s *Service) getOrInitOriginStatus(originKey string) *OriginStatus {
 	return status
 }
 
-func (s *Service) selectPriorityLevel(origin config.OriginConfig, checker healthcheck.Checker, levels []config.PriorityLevel, currentPriority int, currentPrioritySet bool) (int, []string, []notifier.HealthCheckFailure, bool) {
+func (s *Service) selectPriorityLevel(ctx context.Context, origin config.OriginConfig, checker healthcheck.Checker, levels []config.PriorityLevel, currentPriority int, currentPrioritySet bool) (int, []string, []notifier.HealthCheckFailure, bool) {
 	var failures []notifier.HealthCheckFailure
 	for _, level := range levels {
+		if ctx.Err() != nil {
+			break
+		}
 		if !origin.ReturnToPriority && currentPrioritySet && level.Priority > currentPriority {
 			continue
 		}
 
-		healthyIPs, levelFailures := s.checkPriorityLevel(origin, checker, level)
+		healthyIPs, levelFailures := s.checkPriorityLevel(ctx, origin, checker, level)
 		failures = append(failures, levelFailures...)
 		if len(healthyIPs) > 0 {
 			return level.Priority, healthyIPs, failures, true
@@ -398,7 +407,7 @@ func (s *Service) selectPriorityLevel(origin config.OriginConfig, checker health
 	return 0, nil, failures, false
 }
 
-func (s *Service) checkPriorityLevel(origin config.OriginConfig, checker healthcheck.Checker, level config.PriorityLevel) ([]string, []notifier.HealthCheckFailure) {
+func (s *Service) checkPriorityLevel(ctx context.Context, origin config.OriginConfig, checker healthcheck.Checker, level config.PriorityLevel) ([]string, []notifier.HealthCheckFailure) {
 	log.Printf("Checking origin %s priority level %d (%d IPs)", origin.Name, level.Priority, len(level.IPs))
 
 	if len(level.IPs) == 0 {
@@ -408,13 +417,16 @@ func (s *Service) checkPriorityLevel(origin config.OriginConfig, checker healthc
 	var healthyIPs []string
 	var failures []notifier.HealthCheckFailure
 	for _, ip := range level.IPs {
+		if ctx.Err() != nil {
+			break
+		}
 		if err := s.validateIPType(origin.RecordType, ip); err != nil {
 			log.Printf("Invalid IP %s for record type %s: %v", ip, origin.RecordType, err)
 			failures = append(failures, notifier.HealthCheckFailure{Priority: level.Priority, IP: ip, Reason: err.Error()})
 			continue
 		}
 		start := time.Now()
-		if err := checker.Check(ip); err != nil {
+		if err := healthcheck.CheckContext(ctx, checker, ip); err != nil {
 			log.Printf("Health probe failed origin=%s ip=%s priority=%d: %v", origin.Name, ip, level.Priority, err)
 			failures = append(failures, notifier.HealthCheckFailure{Priority: level.Priority, IP: ip, Reason: err.Error()})
 			continue

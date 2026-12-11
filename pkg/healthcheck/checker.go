@@ -22,6 +22,20 @@ type Checker interface {
 	Check(ip string) error
 }
 
+// CheckContext passes cancellation to checkers that support it while preserving
+// the Checker interface for existing callers.
+func CheckContext(ctx context.Context, checker Checker, target string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if contextual, ok := checker.(interface {
+		CheckContext(context.Context, string) error
+	}); ok {
+		return contextual.CheckContext(ctx, target)
+	}
+	return checker.Check(target)
+}
+
 var (
 	ErrUnknownHealthCheckType = errors.New("unknown health check type")
 	ErrUnexpectedStatusCode   = errors.New("unexpected status code")
@@ -70,6 +84,10 @@ type HttpChecker struct {
 }
 
 func (h *HttpChecker) Check(ip string) error {
+	return h.CheckContext(context.Background(), ip)
+}
+
+func (h *HttpChecker) CheckContext(parent context.Context, ip string) error {
 	u := &url.URL{
 		Scheme: h.Scheme,
 		Host:   ip,
@@ -77,7 +95,7 @@ func (h *HttpChecker) Check(ip string) error {
 	}
 	url := u.String()
 
-	ctx, cancel := context.WithTimeout(context.Background(), h.Timeout)
+	ctx, cancel := context.WithTimeout(parent, h.Timeout)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
@@ -148,6 +166,16 @@ type IcmpChecker struct {
 }
 
 func (i *IcmpChecker) Check(ip string) error {
+	return i.CheckContext(context.Background(), ip)
+}
+
+func (i *IcmpChecker) CheckContext(parent context.Context, ip string) error {
+	ctx, cancel := context.WithTimeout(parent, i.Timeout)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	var protocol int
 	var network string
 
@@ -164,6 +192,8 @@ func (i *IcmpChecker) Check(ip string) error {
 		return errors.WithStack(err)
 	}
 	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 
 	msg := icmp.Message{
 		Type: getICMPType(protocol),
@@ -180,22 +210,15 @@ func (i *IcmpChecker) Check(ip string) error {
 		return errors.WithStack(err)
 	}
 
-	_, cancel := context.WithTimeout(context.Background(), i.Timeout)
-	defer cancel()
-
 	if _, err := conn.WriteTo(binMsg, &net.UDPAddr{IP: net.ParseIP(ip)}); err != nil {
-		return errors.WithStack(err)
+		return errors.WithStack(errors.Join(ctx.Err(), err))
 	}
 
 	reply := make([]byte, 1500)
 
-	if err := conn.SetReadDeadline(time.Now().Add(i.Timeout)); err != nil {
-		return errors.WithStack(err)
-	}
-
 	n, _, err := conn.ReadFrom(reply)
 	if err != nil {
-		return errors.WithStack(err)
+		return errors.WithStack(errors.Join(ctx.Err(), err))
 	}
 
 	parsedMsg, err := icmp.ParseMessage(protocol, reply[:n])
