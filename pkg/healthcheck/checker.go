@@ -210,7 +210,7 @@ func (i *IcmpChecker) CheckContext(parent context.Context, ip string) error {
 		return errors.WithStack(err)
 	}
 
-	if _, err := conn.WriteTo(binMsg, &net.UDPAddr{IP: net.ParseIP(ip)}); err != nil {
+	if _, err := conn.WriteTo(binMsg, &net.IPAddr{IP: net.ParseIP(ip)}); err != nil {
 		return errors.WithStack(errors.Join(ctx.Err(), err))
 	}
 

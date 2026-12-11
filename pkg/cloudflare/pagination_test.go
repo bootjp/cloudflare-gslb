@@ -147,3 +147,35 @@ func TestGuardedDNSWriteDoesNotFollowRedirect(t *testing.T) {
 		t.Fatalf("redirected = %t, error = %v", redirected.Load(), err)
 	}
 }
+
+func TestGuardedDNSClientUsesFreshHTTP1Connections(t *testing.T) {
+	type observation struct {
+		protocol string
+		address  string
+	}
+	observed := make(chan observation, 2)
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		observed <- observation{protocol: r.Proto, address: r.RemoteAddr}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+
+	client := newMutationHTTPClient(server.Client().Transport)
+	for range 2 {
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodDelete, server.URL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+	}
+	first, second := <-observed, <-observed
+	if first.protocol != "HTTP/1.1" || second.protocol != "HTTP/1.1" || first.address == second.address {
+		t.Fatalf("expected separate HTTP/1.1 connections, got %+v and %+v", first, second)
+	}
+}
