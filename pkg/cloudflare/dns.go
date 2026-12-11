@@ -2,6 +2,7 @@ package cloudflare
 
 import (
 	"context"
+	"strconv"
 	"time"
 
 	cf "github.com/cloudflare/cloudflare-go/v7"
@@ -60,18 +61,34 @@ func (c *DNSClient) GetDNSRecords(ctx context.Context, name, recordType string) 
 		Type: cf.F(dns.RecordListParamsType(recordType)),
 	}
 
-	result, err := c.api.List(ctx, params)
-	if err != nil {
-		return nil, errors.WithStack(err)
+	var records []dns.RecordResponse
+	for page := int64(1); ; page++ {
+		params.Page = cf.F(float64(page))
+		result, err := c.api.List(ctx, params)
+		if err != nil {
+			return nil, errors.WithStack(err)
+		}
+		records = append(records, result.Result...)
+		// Keep the original context for every page. The SDK page helper uses
+		// a background context when making requests for subsequent pages.
+		if lastDNSPage(page, result) {
+			return records, nil
+		}
 	}
+}
 
-	return result.Result, nil
+func lastDNSPage(page int64, result *pagination.V4PagePaginationArray[dns.RecordResponse]) bool {
+	info := result.ResultInfo
+	if total, err := strconv.ParseInt(info.JSON.ExtraFields["total_pages"].Raw(), 10, 64); err == nil && total > 0 {
+		return page >= total
+	}
+	return info.PerPage == 0 || int64(len(result.Result)) < info.PerPage
 }
 
 func (c *DNSClient) DeleteDNSRecord(ctx context.Context, recordID string) error {
 	_, err := c.api.Delete(ctx, recordID, dns.RecordDeleteParams{
 		ZoneID: cf.F(c.zoneID),
-	})
+	}, mutationOptions(ctx)...)
 	if err != nil {
 		return errors.WithStack(err)
 	}
@@ -116,7 +133,7 @@ func (c *DNSClient) CreateDNSRecord(ctx context.Context, name, recordType, conte
 		Body:   body,
 	}
 
-	record, err := c.api.New(ctx, params)
+	record, err := c.api.New(ctx, params, mutationOptions(ctx)...)
 	if err != nil {
 		return dns.RecordResponse{}, errors.WithStack(err)
 	}
@@ -142,7 +159,7 @@ func (c *DNSClient) UpdateDNSRecord(ctx context.Context, recordID, name, recordT
 		Body:   body,
 	}
 
-	record, err := c.api.Update(ctx, recordID, params)
+	record, err := c.api.Update(ctx, recordID, params, mutationOptions(ctx)...)
 	if err != nil {
 		return dns.RecordResponse{}, errors.WithStack(err)
 	}

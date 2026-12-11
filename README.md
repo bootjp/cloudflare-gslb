@@ -476,10 +476,13 @@ used by clients. Pauses survive priority resets and process restarts.
 Upgrade all daemon and oneshot instances that manage these records before
 using pauses.
 
-PostgreSQL serializes saves and checks for the same record. If the database
-cannot be reached, checks with shared priorities enabled stop before reading
-or updating Cloudflare DNS. If a saved order no longer matches the configured
-groups, reset the order in the UI. Active pauses still apply using the
+PostgreSQL serializes saves and checks for the same record. With shared
+priorities enabled, a check verifies its database transaction before each
+Cloudflare write and cancels its requests when it detects a lost transaction.
+Cloudflare may already have accepted a request that was in flight when the
+transaction was lost; the next check reconciles its result.
+
+If a saved order no longer matches the configured groups, reset the order in the UI. Active pauses still apply using the
 configured order until the override is reset.
 
 #### Optional GitHub OAuth

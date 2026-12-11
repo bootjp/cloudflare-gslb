@@ -134,11 +134,57 @@ func (s *Store) Read(ctx context.Context, record Record) (State, error) {
 	return state, err
 }
 
-// WithOrder holds the per-record lock through the DNS check, including writes.
-func (s *Store) WithOrder(ctx context.Context, record Record, check func(State) error) error {
-	return s.withLockedRecord(ctx, record, func(_ *sql.Tx, state State) error {
-		return check(state)
+// WithOrder supplies the locked order, a context cancelled if the DB session
+// is lost, and a guard that callers must run immediately before a DNS write.
+func (s *Store) WithOrder(ctx context.Context, record Record, check func(context.Context, State, func(context.Context) error) error) error {
+	return s.withLockedRecord(ctx, record, func(tx *sql.Tx, state State) error {
+		checkCtx, cancel := context.WithCancelCause(ctx)
+		defer cancel(nil)
+		guard := func(requestCtx context.Context) error {
+			if err := context.Cause(checkCtx); err != nil {
+				return err
+			}
+			queryCtx, stop := context.WithTimeout(requestCtx, 3*time.Second)
+			defer stop()
+			if _, err := tx.ExecContext(queryCtx, `SELECT 1`); err != nil {
+				lost := fmt.Errorf("verify shared priority transaction: %w", err)
+				cancel(lost)
+				return lost
+			}
+			return context.Cause(checkCtx)
+		}
+		err := checkWhileLocked(checkCtx, guard, func() error {
+			return check(checkCtx, state, guard)
+		})
+		return errors.Join(err, context.Cause(checkCtx))
 	})
+}
+
+func checkWhileLocked(ctx context.Context, guard func(context.Context) error, check func() error) error {
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if guard(ctx) != nil {
+					return
+				}
+			}
+		}
+	}()
+	defer func() {
+		close(stop)
+		<-done
+	}()
+	return check()
 }
 
 func (s *Store) Save(ctx context.Context, record Record, revision int64, order []int) error {

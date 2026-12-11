@@ -174,7 +174,7 @@ func assertSaveWaitsForCheck(t *testing.T, webStore, checkStore *priority.Store,
 	release := make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
-		done <- checkStore.WithOrder(ctx, record, func(state priority.State) error {
+		done <- checkStore.WithOrder(ctx, record, func(_ context.Context, state priority.State, _ func(context.Context) error) error {
 			locked <- state
 			<-release
 			return nil

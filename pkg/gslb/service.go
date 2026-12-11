@@ -250,7 +250,7 @@ func (s *Service) reconcileOrigin(ctx context.Context, origin config.OriginConfi
 	if !ok {
 		return fmt.Errorf("missing shared priority record for %s", origin.Name)
 	}
-	err := s.priorityStore.WithOrder(ctx, record, func(state priority.State) error {
+	err := s.priorityStore.WithOrder(ctx, record, func(checkCtx context.Context, state priority.State, guard func(context.Context) error) error {
 		effective, err := record.Apply(state)
 		if err != nil {
 			if len(state.Paused) == 0 {
@@ -258,7 +258,7 @@ func (s *Service) reconcileOrigin(ctx context.Context, origin config.OriginConfi
 			}
 			log.Printf("Cannot apply order for %s: %v; applying maintenance stops using configured order", origin.Name, err)
 		}
-		return s.checkMaintenance(ctx, record, effective, state, checker)
+		return s.checkMaintenance(cloudflare.WithMutationGuard(checkCtx, guard), record, effective, state, checker)
 	})
 	if err != nil {
 		return fmt.Errorf("reconcile %s with shared priorities: %w", origin.Name, err)
@@ -331,7 +331,7 @@ func (s *Service) checkIPCandidates(ctx context.Context, origin config.OriginCon
 }
 
 func currentIPPriority(levels []config.PriorityLevel, currentIPs []string, status *OriginStatus, paused func(string) bool) (int, bool) {
-	if paused != nil && (len(currentIPs) == 0 || slices.ContainsFunc(currentIPs, paused)) {
+	if len(currentIPs) == 0 || (paused != nil && slices.ContainsFunc(currentIPs, paused)) {
 		return levels[0].Priority, false
 	}
 	if detected, ok := detectCurrentPriority(levels, currentIPs); ok {

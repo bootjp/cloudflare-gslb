@@ -39,3 +39,66 @@ func TestWithdrawPausedIPWithoutHealthyReplacement(t *testing.T) {
 		t.Fatalf("paused IP still published: deleted record %q", deleted)
 	}
 }
+
+func TestPauseResumeWithEmptyDNSIgnoresPriorDaemonPriority(t *testing.T) {
+	const primary = "192.0.2.1"
+	const backup = "192.0.2.2"
+	origin := config.OriginConfig{
+		Name: "www.example.com", ZoneName: "default", RecordType: "A",
+		PriorityFailoverIPs: []string{primary}, FailoverIPs: []string{backup},
+		ReturnToPriority: false,
+	}
+	ctx := context.Background()
+	for _, mode := range []string{"daemon", "oneshot"} {
+		t.Run(mode, func(t *testing.T) {
+			service, client := createTestService(origin)
+			current := backup
+			client.GetDNSRecordsFunc = func(context.Context, string, string) ([]dns.RecordResponse, error) {
+				if current == "" {
+					return nil, nil
+				}
+				return []dns.RecordResponse{{ID: "active", Content: current, Type: dns.RecordResponseTypeA}}, nil
+			}
+			client.DeleteDNSRecordFunc = func(_ context.Context, id string) error {
+				if id != "active" {
+					return errors.New("unexpected record to delete")
+				}
+				current = ""
+				return nil
+			}
+			client.ReplaceRecordsFunc = func(_ context.Context, _, _ string, values []string) error {
+				if len(values) != 1 {
+					return errors.New("expected a single healthy IP")
+				}
+				current = values[0]
+				return nil
+			}
+
+			down := hcmock.NewCheckerMock(func(ip string) error {
+				if ip == backup {
+					return nil
+				}
+				return errors.New("primary down")
+			})
+			if err := service.reconcileOrigin(ctx, origin, down); err != nil {
+				t.Fatal(err)
+			}
+			if err := service.checkIPWithMaintenance(ctx, origin, down, priority.State{Paused: []string{backup}}); err != nil || current != "" {
+				t.Fatalf("stop did not withdraw backup: %q, %v", current, err)
+			}
+			if mode == "oneshot" {
+				fresh, _ := createTestService(origin)
+				service.originStatus = fresh.originStatus
+			}
+			recovered := hcmock.NewCheckerMock(func(ip string) error {
+				if ip == primary {
+					return nil
+				}
+				return errors.New("backup down")
+			})
+			if err := service.reconcileOrigin(ctx, origin, recovered); err != nil || current != primary {
+				t.Fatalf("DNS after resume = %q, error = %v; want %s", current, err, primary)
+			}
+		})
+	}
+}
