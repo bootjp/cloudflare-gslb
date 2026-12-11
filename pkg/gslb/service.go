@@ -14,6 +14,7 @@ import (
 	"github.com/bootjp/cloudflare-gslb/pkg/cloudflare"
 	"github.com/bootjp/cloudflare-gslb/pkg/healthcheck"
 	"github.com/bootjp/cloudflare-gslb/pkg/notifier"
+	"github.com/bootjp/cloudflare-gslb/pkg/priority"
 	"github.com/cloudflare/cloudflare-go/v7/dns"
 	"github.com/cockroachdb/errors"
 )
@@ -34,11 +35,13 @@ type OriginStatus struct {
 }
 
 type Service struct {
-	config     *config.Config
-	dnsClient  cloudflare.DNSClientInterface
-	checkMutex sync.Mutex
-	stopCh     chan struct{}
-	wg         sync.WaitGroup
+	priorityStore   *priority.Store
+	priorityRecords map[[3]string]priority.Record
+	config          *config.Config
+	dnsClient       cloudflare.DNSClientInterface
+	checkMutex      sync.Mutex
+	stopCh          chan struct{}
+	wg              sync.WaitGroup
 
 	dnsClientsMutex sync.RWMutex
 	dnsClients      map[string]cloudflare.DNSClientInterface
@@ -108,6 +111,17 @@ func buildNotifiers(cfg *config.Config) []notifier.Notifier {
 }
 
 func NewService(cfg *config.Config) (*Service, error) {
+	return NewServiceWithPriorities(cfg, nil, nil)
+}
+
+func NewServiceWithPriorities(cfg *config.Config, store *priority.Store, records []priority.Record) (*Service, error) {
+	if cfg.SharedPriorities && store == nil {
+		return nil, errors.New("shared priorities require PostgreSQL")
+	}
+	priorityRecords := make(map[[3]string]priority.Record, len(records))
+	for _, record := range records {
+		priorityRecords[recordKey(record.Origin)] = record
+	}
 	if len(cfg.CloudflareZoneIDs) == 0 {
 		return nil, ErrNoCloudflareZoneConfig
 	}
@@ -132,14 +146,16 @@ func NewService(cfg *config.Config) (*Service, error) {
 	notifiers := buildNotifiers(cfg)
 
 	return &Service{
-		config:       cfg,
-		dnsClient:    defaultClient,
-		stopCh:       make(chan struct{}),
-		dnsClients:   dnsClients,
-		originStatus: make(map[string]*OriginStatus),
-		zoneMap:      zoneMap,
-		zoneIDMap:    zoneIDMap,
-		notifiers:    notifiers,
+		config:          cfg,
+		priorityStore:   store,
+		priorityRecords: priorityRecords,
+		dnsClient:       defaultClient,
+		stopCh:          make(chan struct{}),
+		dnsClients:      dnsClients,
+		originStatus:    make(map[string]*OriginStatus),
+		zoneMap:         zoneMap,
+		zoneIDMap:       zoneIDMap,
+		notifiers:       notifiers,
 	}, nil
 }
 
@@ -204,24 +220,49 @@ func (s *Service) monitorOrigin(ctx context.Context, origin config.OriginConfig)
 			return
 		case <-ticker.C:
 			log.Printf("Running check cycle for origin: %s (%s)", origin.Name, origin.RecordType)
-			s.checkOrigin(ctx, origin, checker)
+			if err := s.reconcileOrigin(ctx, origin, checker); err != nil {
+				log.Printf("Check failed for %s: %v", origin.Name, err)
+			}
 		}
 	}
 }
 
-func (s *Service) checkOrigin(ctx context.Context, origin config.OriginConfig, checker healthcheck.Checker) {
+func (s *Service) checkOrigin(ctx context.Context, origin config.OriginConfig, checker healthcheck.Checker) error {
 	if origin.RecordType == recordTypeCNAME {
-		if err := s.checkCNAMEOrigin(ctx, origin, checker); err != nil {
-			log.Printf("CNAME check failed for %s: %v", origin.Name, err)
-		}
-		return
+		return s.checkCNAMEOrigin(ctx, origin, checker)
 	}
 	s.checkIPOrigin(ctx, origin, checker)
+	return nil
+}
+
+func recordKey(origin config.OriginConfig) [3]string {
+	return [3]string{origin.ZoneName, origin.Name, origin.RecordType}
+}
+
+func (s *Service) reconcileOrigin(ctx context.Context, origin config.OriginConfig, checker healthcheck.Checker) error {
+	s.checkMutex.Lock()
+	defer s.checkMutex.Unlock()
+	if s.priorityStore == nil {
+		return s.checkOrigin(ctx, origin, checker)
+	}
+	record, ok := s.priorityRecords[recordKey(origin)]
+	if !ok {
+		return fmt.Errorf("missing shared priority record for %s", origin.Name)
+	}
+	err := s.priorityStore.WithOrder(ctx, record, func(state priority.State) error {
+		effective, err := record.Apply(state)
+		if err != nil {
+			return err
+		}
+		return s.checkOrigin(ctx, effective, checker)
+	})
+	if err != nil {
+		return fmt.Errorf("reconcile %s with shared priorities: %w", origin.Name, err)
+	}
+	return nil
 }
 
 func (s *Service) checkIPOrigin(ctx context.Context, origin config.OriginConfig, checker healthcheck.Checker) {
-	s.checkMutex.Lock()
-	defer s.checkMutex.Unlock()
 
 	log.Printf("Checking origin: %s (%s)", origin.Name, origin.RecordType)
 
@@ -612,11 +653,7 @@ func (s *Service) runOriginCheck(ctx context.Context, origin config.OriginConfig
 	if err != nil {
 		return fmt.Errorf("failed to create health checker for %s: %w", origin.Name, err)
 	}
-	if origin.RecordType == recordTypeCNAME {
-		return s.checkCNAMEOrigin(ctx, origin, checker)
-	}
-	s.checkOrigin(ctx, origin, checker)
-	return nil
+	return s.reconcileOrigin(ctx, origin, checker)
 }
 
 func (s *Service) RunOneShot(ctx context.Context) error {

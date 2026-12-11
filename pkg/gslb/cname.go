@@ -16,8 +16,6 @@ const recordTypeCNAME = "CNAME"
 
 // checkCNAMEOrigin selects one healthy DNS target according to its priority.
 func (s *Service) checkCNAMEOrigin(ctx context.Context, origin config.OriginConfig, checker healthcheck.Checker) error {
-	s.checkMutex.Lock()
-	defer s.checkMutex.Unlock()
 	client := s.getDNSClientForOrigin(origin)
 	candidates := append([]config.CNAMETarget(nil), origin.CNAMETargets...)
 	if len(candidates) == 0 {

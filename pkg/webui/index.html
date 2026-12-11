@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GSLB 優先順位</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/order.js"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <p class="brand">Cloudflare GSLB</p>
+      <h1>優先順位</h1>
+      <p>上から順にヘルスチェックを行い、最初に正常と判定されたグループを採用します。</p>
+    </header>
+    {{if .DryRun}}<p class="notice">ドライラン設定です。この設定を使う実行では DNS を更新しません。</p>{{end}}
+    {{if .Message}}<p class="notice" role="status">{{.Message}}</p>{{end}}
+    <noscript><p class="notice">並べ替えには JavaScript が必要です。</p></noscript>
+    {{range .Cards}}
+    <section id="record-{{.Record.ID}}" aria-labelledby="title-{{.Record.ID}}">
+      <div class="heading">
+        <div>
+          <h2 id="title-{{.Record.ID}}">{{.Record.Origin.Name}}</h2>
+          <p class="metadata">{{.Record.Origin.ZoneName}} · {{.Record.Origin.RecordType}}</p>
+        </div>
+        <span class="mode {{if .State.Order}}override{{end}}">{{if .State.Order}}手動設定{{else}}設定ファイル{{end}}</span>
+      </div>
+      {{if .NeedsReset}}<p class="notice">候補構成が変わったため DNS 更新を停止しています。設定ファイルの順序に戻すと再開できます。</p>{{end}}
+      <form method="post" action="/records/{{.Record.ID}}">
+        <input type="hidden" name="csrf" value="{{$.CSRF}}">
+        <input type="hidden" name="revision" value="{{.State.Revision}}">
+        <ol>
+          {{range .Groups}}
+          <li>
+            <div class="group">
+              {{if .Name}}<strong>{{.Name}}</strong>{{end}}
+              <span class="targets">{{range .Targets}}<code>{{.}}</code>{{end}}</span>
+            </div>
+            <input type="hidden" name="group" value="{{.Priority}}">
+            <div class="moves">
+              <button type="button" data-move="up" disabled>↑ <span>上へ</span></button>
+              <button type="button" data-move="down" disabled>↓ <span>下へ</span></button>
+            </div>
+          </li>
+          {{else}}<li>候補が設定されていません。</li>{{end}}
+        </ol>
+        <div class="actions">
+          {{if and (not .NeedsReset) (gt (len .Groups) 1)}}<button name="action" value="save" class="primary" disabled>順序を保存</button>{{end}}
+          {{if .State.Order}}<button name="action" value="reset">設定ファイルの順序に戻す</button>{{end}}
+        </div>
+      </form>
+    </section>
+    {{else}}
+    <p class="notice">管理対象の DNS レコードがありません。</p>
+    {{end}}
+  </main>
+</body>
+</html>

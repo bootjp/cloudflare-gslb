@@ -430,6 +430,47 @@ This is useful for:
 - Kubernetes CronJobs
 - Testing configuration
 
+### Web UI for maintenance
+
+Set `shared_priorities: true` at the top level of your YAML configuration
+(`"shared_priorities": true` in JSON). Set `GSLB_POSTGRES_DSN` in the daemon
+and every oneshot job that manages the same records. Use the same PostgreSQL
+database and schema, and the same record and candidate configuration, for
+all instances. The application creates `gslb_priority_overrides` on startup.
+The database role needs permission to create the table and to select, insert,
+and update its rows. Use a connection string such as
+`postgres://gslb@db.example.net/gslb?sslmode=verify-full&connect_timeout=5`,
+providing any credentials through your deployment's secret store.
+
+Set `GSLB_WEB_PASSWORD` for the web process. Start the daemon with the Web UI:
+
+```bash
+./gslb -config config.yaml -web-listen 127.0.0.1:8080
+```
+
+Open `http://127.0.0.1:8080` and sign in with the username `admin` and the
+configured password. Use HTTPS through a reverse proxy when accessing the
+UI remotely. If a scheduler already runs oneshot, run the UI by itself:
+
+```bash
+./gslb -config config.yaml -web-listen 127.0.0.1:8080 -web-only
+./cloudflare-gslb-oneshot -config config.yaml
+```
+
+Use the up and down buttons to reorder A and AAAA groups or CNAME candidates,
+then save. The next health check uses the saved order and selects the first
+healthy group even if `return_to_priority` is false. Each IP group retains
+its round robin behavior. Resetting restores the configuration file's order
+and `return_to_priority` behavior. With `return_to_priority: false`, a
+healthy current group may stay selected after a reset. To move traffic
+back first, put the desired group at the top, save, and let a check switch DNS
+before resetting.
+
+PostgreSQL serializes saves and checks for the same record. If the database
+cannot be reached, checks with shared priorities enabled stop before reading
+or updating Cloudflare DNS. If configured groups change while an override is
+active, that record stops reconciling until the override is reset in the UI.
+
 ### Docker Usage
 
 The application is available as Docker images for both continuous and one-shot modes:

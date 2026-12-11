@@ -43,6 +43,7 @@ var (
 
 // Config はアプリケーションの設定を表す構造体
 type Config struct {
+	SharedPriorities   bool                 `json:"shared_priorities,omitempty" yaml:"shared_priorities,omitempty"`
 	DryRun             bool                 `json:"dry_run" yaml:"dry_run"`
 	CloudflareAPIToken string               `json:"cloudflare_api_token" yaml:"cloudflare_api_token"`
 	CloudflareZoneIDs  []ZoneConfig         `json:"cloudflare_zones" yaml:"cloudflare_zones"`
@@ -224,6 +225,7 @@ func LoadConfig(path string) (*Config, error) {
 }
 
 type rawConfig struct {
+	SharedPriorities   bool                 `json:"shared_priorities,omitempty" yaml:"shared_priorities,omitempty"`
 	DryRun             bool                 `json:"dry_run" yaml:"dry_run"`
 	CloudflareAPIToken string               `json:"cloudflare_api_token" yaml:"cloudflare_api_token"`
 	CloudflareZoneID   string               `json:"cloudflare_zone_id" yaml:"cloudflare_zone_id"`
@@ -259,6 +261,7 @@ func decodeConfig(ext fileExt, data []byte) (rawConfig, error) {
 func buildConfig(tmpConfig rawConfig) *Config {
 	return &Config{
 		DryRun:             tmpConfig.DryRun,
+		SharedPriorities:   tmpConfig.SharedPriorities,
 		CloudflareAPIToken: tmpConfig.CloudflareAPIToken,
 		CloudflareZoneIDs:  tmpConfig.CloudflareZoneIDs,
 		CheckInterval:      time.Duration(tmpConfig.CheckInterval) * time.Second,
