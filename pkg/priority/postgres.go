@@ -3,11 +3,13 @@ package priority
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/bootjp/cloudflare-gslb/config"
@@ -16,6 +18,8 @@ import (
 )
 
 const databaseEnv = "GSLB_POSTGRES_DSN"
+
+const transactionIOTimeout = 3 * time.Second
 
 type State struct {
 	Revision    int64
@@ -118,7 +122,7 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 
-func scanState(row *sql.Row) (State, error) {
+func scanState(row interface{ Scan(...any) error }) (State, error) {
 	var state State
 	var order, paused []byte
 	if err := row.Scan(&state.Revision, &state.fingerprint, &order, &paused); err != nil {
@@ -152,16 +156,21 @@ func (s *Store) WithOrder(ctx context.Context, record Record, check func(context
 }
 
 func (s *Store) withOrder(ctx context.Context, record Record, ticks <-chan time.Time, check func(context.Context, State, func(context.Context) error) error) error {
-	return s.withLockedRecord(ctx, record, func(tx *sql.Tx, state State) error {
+	return s.withLockedRecord(ctx, record, func(tx pgx.Tx, state State) error {
 		checkCtx, cancel := context.WithCancelCause(ctx)
 		defer cancel(nil)
+		// pgx transactions permit one query at a time. Serialize the periodic
+		// health query and the check immediately before the DNS write.
+		var guardMu sync.Mutex
 		guard := func(requestCtx context.Context) error {
+			guardMu.Lock()
+			defer guardMu.Unlock()
 			if err := context.Cause(checkCtx); err != nil {
 				return err
 			}
-			queryCtx, stop := context.WithTimeout(requestCtx, 3*time.Second)
+			queryCtx, stop := context.WithTimeout(requestCtx, transactionIOTimeout)
 			defer stop()
-			if _, err := tx.ExecContext(queryCtx, `SELECT 1`); err != nil {
+			if _, err := tx.Exec(queryCtx, `SELECT 1`); err != nil {
 				lost := fmt.Errorf("verify shared priority transaction: %w", err)
 				cancel(lost)
 				return lost
@@ -210,7 +219,7 @@ func (s *Store) Save(ctx context.Context, record Record, revision int64, order [
 	if err != nil {
 		return err
 	}
-	return s.withLockedRecord(ctx, record, func(tx *sql.Tx, state State) error {
+	return s.withLockedRecord(ctx, record, func(tx pgx.Tx, state State) error {
 		if revision != state.Revision {
 			return ErrConflict
 		}
@@ -219,7 +228,7 @@ func (s *Store) Save(ctx context.Context, record Record, revision int64, order [
 				return err
 			}
 		}
-		_, err := tx.ExecContext(ctx, `
+		_, err := tx.Exec(ctx, `
 			UPDATE gslb_priority_overrides
 			SET revision = revision + 1, fingerprint = $2, group_order = $3
 			WHERE record_id = $1`, record.ID, record.fingerprint, string(encoded))
@@ -232,7 +241,7 @@ func (s *Store) SetPaused(ctx context.Context, record Record, revision int64, ta
 		return ErrInvalidTarget
 	}
 	target = TargetKey(record.Origin.RecordType, target)
-	return s.withLockedRecord(ctx, record, func(tx *sql.Tx, state State) error {
+	return s.withLockedRecord(ctx, record, func(tx pgx.Tx, state State) error {
 		if revision != state.Revision {
 			return ErrConflict
 		}
@@ -249,7 +258,7 @@ func (s *Store) SetPaused(ctx context.Context, record Record, revision int64, ta
 		if err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, `
+		_, err = tx.Exec(ctx, `
 			UPDATE gslb_priority_overrides SET revision = revision + 1, paused_targets = $2
 			WHERE record_id = $1`, record.ID, string(encoded))
 		return err
@@ -269,18 +278,45 @@ func (s *Store) CanRestoreCNAME(ctx context.Context, record Record) (bool, error
 	return registered, err
 }
 
-func (s *Store) withLockedRecord(ctx context.Context, record Record, action func(*sql.Tx, State) error) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+func (s *Store) withLockedRecord(ctx context.Context, record Record, action func(pgx.Tx, State) error) error {
+	conn, err := s.db.Conn(ctx)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, `
+	defer func() { _ = conn.Close() }()
+	// Use the native transaction so COMMIT and ROLLBACK can each have a
+	// deadline independent of how long health checks held the row lock.
+	return conn.Raw(func(driverConn any) error {
+		client, ok := driverConn.(*stdlib.Conn)
+		if !ok {
+			return errors.New("expected a pgx database connection")
+		}
+		native := client.Conn()
+		err := runLockedRecord(ctx, native, record, action)
+		if native.IsClosed() {
+			return errors.Join(err, driver.ErrBadConn)
+		}
+		return err
+	})
+}
+
+func runLockedRecord(ctx context.Context, conn *pgx.Conn, record Record, action func(pgx.Tx, State) error) error {
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		// An aborted operation still needs time to release the row lock.
+		rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), transactionIOTimeout)
+		defer cancel()
+		_ = tx.Rollback(rollbackCtx)
+	}()
+	if _, err := tx.Exec(ctx, `
 		INSERT INTO gslb_priority_overrides (record_id) VALUES ($1)
 		ON CONFLICT (record_id) DO NOTHING`, record.ID); err != nil {
 		return err
 	}
-	state, err := scanState(tx.QueryRowContext(ctx, `
+	state, err := scanState(tx.QueryRow(ctx, `
 		SELECT revision, fingerprint, group_order, paused_targets
 		FROM gslb_priority_overrides WHERE record_id = $1 FOR UPDATE`, record.ID))
 	if err != nil {
@@ -289,5 +325,10 @@ func (s *Store) withLockedRecord(ctx context.Context, record Record, action func
 	if err := action(tx, state); err != nil {
 		return err
 	}
-	return tx.Commit()
+	commitCtx, cancel := context.WithTimeout(ctx, transactionIOTimeout)
+	defer cancel()
+	if err := tx.Commit(commitCtx); err != nil {
+		return fmt.Errorf("commit shared priority transaction: %w", err)
+	}
+	return nil
 }

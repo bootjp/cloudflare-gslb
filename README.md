@@ -539,7 +539,9 @@ PostgreSQL serializes saves and checks for the same record. With shared
 priorities enabled, a check verifies its database transaction before each
 Cloudflare write and cancels its requests when it detects a lost transaction.
 Cloudflare may already have accepted a request that was in flight when the
-transaction was lost; the next check reconciles its result.
+transaction was lost; the next check reconciles its result. PostgreSQL can
+also commit a change before its response times out. If the UI reports that a
+save could not be confirmed, reload the page to see the stored state.
 
 If a saved order no longer matches the configured groups, reset the order in
 the UI. With no paused targets, health checks and failover for that record
