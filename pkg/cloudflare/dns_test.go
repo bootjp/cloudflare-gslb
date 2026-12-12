@@ -46,6 +46,9 @@ func (f *fakeCloudflareAPI) List(ctx context.Context, params dns.RecordListParam
 	if f.listErr != nil {
 		return nil, f.listErr
 	}
+	if params.Page.Value > 1 {
+		return &pagination.V4PagePaginationArray[dns.RecordResponse]{}, nil
+	}
 	records := make([]dns.RecordResponse, len(f.listResp))
 	copy(records, f.listResp)
 	return &pagination.V4PagePaginationArray[dns.RecordResponse]{

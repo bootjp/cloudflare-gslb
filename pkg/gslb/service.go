@@ -6,6 +6,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/bootjp/cloudflare-gslb/pkg/cloudflare"
 	"github.com/bootjp/cloudflare-gslb/pkg/healthcheck"
 	"github.com/bootjp/cloudflare-gslb/pkg/notifier"
+	"github.com/bootjp/cloudflare-gslb/pkg/priority"
 	"github.com/cloudflare/cloudflare-go/v7/dns"
 	"github.com/cockroachdb/errors"
 )
@@ -34,11 +36,13 @@ type OriginStatus struct {
 }
 
 type Service struct {
-	config     *config.Config
-	dnsClient  cloudflare.DNSClientInterface
-	checkMutex sync.Mutex
-	stopCh     chan struct{}
-	wg         sync.WaitGroup
+	priorityStore   *priority.Store
+	priorityRecords map[[3]string]priority.Record
+	config          *config.Config
+	dnsClient       cloudflare.DNSClientInterface
+	checkMutex      sync.Mutex
+	stopCh          chan struct{}
+	wg              sync.WaitGroup
 
 	dnsClientsMutex sync.RWMutex
 	dnsClients      map[string]cloudflare.DNSClientInterface
@@ -108,6 +112,17 @@ func buildNotifiers(cfg *config.Config) []notifier.Notifier {
 }
 
 func NewService(cfg *config.Config) (*Service, error) {
+	return NewServiceWithPriorities(cfg, nil, nil)
+}
+
+func NewServiceWithPriorities(cfg *config.Config, store *priority.Store, records []priority.Record) (*Service, error) {
+	if cfg.SharedPriorities && store == nil {
+		return nil, errors.New("shared priorities require PostgreSQL")
+	}
+	priorityRecords := make(map[[3]string]priority.Record, len(records))
+	for _, record := range records {
+		priorityRecords[recordKey(record.Origin)] = record
+	}
 	if len(cfg.CloudflareZoneIDs) == 0 {
 		return nil, ErrNoCloudflareZoneConfig
 	}
@@ -132,14 +147,16 @@ func NewService(cfg *config.Config) (*Service, error) {
 	notifiers := buildNotifiers(cfg)
 
 	return &Service{
-		config:       cfg,
-		dnsClient:    defaultClient,
-		stopCh:       make(chan struct{}),
-		dnsClients:   dnsClients,
-		originStatus: make(map[string]*OriginStatus),
-		zoneMap:      zoneMap,
-		zoneIDMap:    zoneIDMap,
-		notifiers:    notifiers,
+		config:          cfg,
+		priorityStore:   store,
+		priorityRecords: priorityRecords,
+		dnsClient:       defaultClient,
+		stopCh:          make(chan struct{}),
+		dnsClients:      dnsClients,
+		originStatus:    make(map[string]*OriginStatus),
+		zoneMap:         zoneMap,
+		zoneIDMap:       zoneIDMap,
+		notifiers:       notifiers,
 	}, nil
 }
 
@@ -204,31 +221,60 @@ func (s *Service) monitorOrigin(ctx context.Context, origin config.OriginConfig)
 			return
 		case <-ticker.C:
 			log.Printf("Running check cycle for origin: %s (%s)", origin.Name, origin.RecordType)
-			s.checkOrigin(ctx, origin, checker)
+			if err := s.reconcileOrigin(ctx, origin, checker); err != nil {
+				log.Printf("Check failed for %s: %v", origin.Name, err)
+			}
 		}
 	}
 }
 
-func (s *Service) checkOrigin(ctx context.Context, origin config.OriginConfig, checker healthcheck.Checker) {
+func (s *Service) checkOrigin(ctx context.Context, origin config.OriginConfig, checker healthcheck.Checker) error {
 	if origin.RecordType == recordTypeCNAME {
-		if err := s.checkCNAMEOrigin(ctx, origin, checker); err != nil {
-			log.Printf("CNAME check failed for %s: %v", origin.Name, err)
-		}
-		return
+		return s.checkCNAMEOrigin(ctx, origin, checker)
 	}
-	s.checkIPOrigin(ctx, origin, checker)
+	return s.checkIPCandidates(ctx, origin, checker, nil)
 }
 
-func (s *Service) checkIPOrigin(ctx context.Context, origin config.OriginConfig, checker healthcheck.Checker) {
+func recordKey(origin config.OriginConfig) [3]string {
+	return [3]string{origin.ZoneName, origin.Name, origin.RecordType}
+}
+
+func (s *Service) reconcileOrigin(ctx context.Context, origin config.OriginConfig, checker healthcheck.Checker) error {
 	s.checkMutex.Lock()
 	defer s.checkMutex.Unlock()
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+	if s.priorityStore == nil {
+		return s.checkOrigin(ctx, origin, checker)
+	}
+	record, ok := s.priorityRecords[recordKey(origin)]
+	if !ok {
+		return fmt.Errorf("missing shared priority record for %s", origin.Name)
+	}
+	err := s.priorityStore.WithOrder(ctx, record, func(checkCtx context.Context, state priority.State, guard func(context.Context) error) error {
+		effective, err := record.Apply(state)
+		if err != nil {
+			if len(state.Paused) == 0 {
+				return err
+			}
+			log.Printf("Cannot apply order for %s: %v; applying maintenance stops using configured order", origin.Name, err)
+		}
+		return s.checkMaintenance(cloudflare.WithMutationGuard(checkCtx, guard), record, effective, state, checker)
+	})
+	if err != nil {
+		return fmt.Errorf("reconcile %s with shared priorities: %w", origin.Name, err)
+	}
+	return nil
+}
 
+func (s *Service) checkIPCandidates(ctx context.Context, origin config.OriginConfig, checker healthcheck.Checker, paused func(string) bool) error {
 	log.Printf("Checking origin: %s (%s)", origin.Name, origin.RecordType)
 
 	priorityLevels := origin.EffectivePriorityLevels()
 	if len(priorityLevels) == 0 {
 		log.Printf("No priority levels configured for %s", origin.Name)
-		return
+		return nil
 	}
 	priorityLevels = sortPriorityLevels(priorityLevels)
 	maxPriority := priorityLevels[0].Priority
@@ -237,8 +283,7 @@ func (s *Service) checkIPOrigin(ctx context.Context, origin config.OriginConfig,
 
 	records, err := dnsClient.GetDNSRecords(ctx, origin.Name, origin.RecordType)
 	if err != nil {
-		log.Printf("Failed to get DNS records for %s: %v", origin.Name, err)
-		return
+		return fmt.Errorf("read DNS records for %s: %w", origin.Name, err)
 	}
 
 	originKey := fmt.Sprintf("%s-%s-%s", origin.ZoneName, origin.Name, origin.RecordType)
@@ -246,40 +291,36 @@ func (s *Service) checkIPOrigin(ctx context.Context, origin config.OriginConfig,
 
 	currentIPs := collectRecordIPs(records)
 
-	currentPriority := status.CurrentPriority
-	currentPrioritySet := status.Initialized
+	currentPriority, currentPrioritySet := currentIPPriority(priorityLevels, currentIPs, status, paused)
 
-	if detectedPriority, ok := detectCurrentPriority(priorityLevels, currentIPs); ok {
-		currentPriority = detectedPriority
-		currentPrioritySet = true
+	selectedPriority, selectedIPs, failures, ok := s.selectPriorityLevel(ctx, origin, checker, priorityLevels, currentPriority, currentPrioritySet)
+	if err := context.Cause(ctx); err != nil {
+		return err
 	}
-
-	if !currentPrioritySet {
-		currentPriority = maxPriority
-		currentPrioritySet = true
-	}
-
-	selectedPriority, selectedIPs, failures, ok := s.selectPriorityLevel(origin, checker, priorityLevels, currentPriority, currentPrioritySet)
 	if !ok {
 		log.Printf("No healthy IPs available for %s", origin.Name)
 		s.updateOriginStatus(originKey, currentPriority, currentIPs, currentPrioritySet)
-		return
+		return nil
 	}
 
 	selectedIPs = s.filterValidIPs(origin.RecordType, selectedIPs)
 	if len(selectedIPs) == 0 {
 		log.Printf("No valid IPs available for %s (%s)", origin.Name, origin.RecordType)
 		s.updateOriginStatus(originKey, currentPriority, currentIPs, currentPrioritySet)
-		return
+		return nil
 	}
 
 	if sameIPSet(currentIPs, selectedIPs) {
 		s.updateOriginStatus(originKey, selectedPriority, selectedIPs, true)
-		return
+		return nil
 	}
 
-	if !s.writeIPRecords(ctx, origin, dnsClient, selectedIPs) {
-		return
+	if s.config.DryRun {
+		log.Printf("Dry run: would update %s (%s) to %v", origin.Name, origin.RecordType, selectedIPs)
+		return nil
+	}
+	if err := dnsClient.ReplaceRecords(ctx, origin.Name, origin.RecordType, selectedIPs); err != nil {
+		return fmt.Errorf("update DNS records for %s: %w", origin.Name, err)
 	}
 
 	s.updateOriginStatus(originKey, selectedPriority, selectedIPs, true)
@@ -290,6 +331,20 @@ func (s *Service) checkIPOrigin(ctx context.Context, origin config.OriginConfig,
 
 	failures = failuresForChange(failures, currentIPs, selectedIPs, currentPriority, selectedPriority)
 	s.sendNotifications(origin, currentIPs, selectedIPs, reason, isPriorityIP, isFailoverIP, currentPriority, selectedPriority, maxPriority, failures)
+	return nil
+}
+
+func currentIPPriority(levels []config.PriorityLevel, currentIPs []string, status *OriginStatus, paused func(string) bool) (int, bool) {
+	if len(currentIPs) == 0 || (paused != nil && slices.ContainsFunc(currentIPs, paused)) {
+		return levels[0].Priority, false
+	}
+	if detected, ok := detectCurrentPriority(levels, currentIPs); ok {
+		return detected, true
+	}
+	if status.Initialized {
+		return status.CurrentPriority, true
+	}
+	return levels[0].Priority, true
 }
 
 func failuresForChange(failures []notifier.HealthCheckFailure, currentIPs, selectedIPs []string, currentPriority, selectedPriority int) []notifier.HealthCheckFailure {
@@ -330,14 +385,17 @@ func (s *Service) getOrInitOriginStatus(originKey string) *OriginStatus {
 	return status
 }
 
-func (s *Service) selectPriorityLevel(origin config.OriginConfig, checker healthcheck.Checker, levels []config.PriorityLevel, currentPriority int, currentPrioritySet bool) (int, []string, []notifier.HealthCheckFailure, bool) {
+func (s *Service) selectPriorityLevel(ctx context.Context, origin config.OriginConfig, checker healthcheck.Checker, levels []config.PriorityLevel, currentPriority int, currentPrioritySet bool) (int, []string, []notifier.HealthCheckFailure, bool) {
 	var failures []notifier.HealthCheckFailure
 	for _, level := range levels {
+		if ctx.Err() != nil {
+			break
+		}
 		if !origin.ReturnToPriority && currentPrioritySet && level.Priority > currentPriority {
 			continue
 		}
 
-		healthyIPs, levelFailures := s.checkPriorityLevel(origin, checker, level)
+		healthyIPs, levelFailures := s.checkPriorityLevel(ctx, origin, checker, level)
 		failures = append(failures, levelFailures...)
 		if len(healthyIPs) > 0 {
 			return level.Priority, healthyIPs, failures, true
@@ -347,7 +405,7 @@ func (s *Service) selectPriorityLevel(origin config.OriginConfig, checker health
 	return 0, nil, failures, false
 }
 
-func (s *Service) checkPriorityLevel(origin config.OriginConfig, checker healthcheck.Checker, level config.PriorityLevel) ([]string, []notifier.HealthCheckFailure) {
+func (s *Service) checkPriorityLevel(ctx context.Context, origin config.OriginConfig, checker healthcheck.Checker, level config.PriorityLevel) ([]string, []notifier.HealthCheckFailure) {
 	log.Printf("Checking origin %s priority level %d (%d IPs)", origin.Name, level.Priority, len(level.IPs))
 
 	if len(level.IPs) == 0 {
@@ -357,13 +415,16 @@ func (s *Service) checkPriorityLevel(origin config.OriginConfig, checker healthc
 	var healthyIPs []string
 	var failures []notifier.HealthCheckFailure
 	for _, ip := range level.IPs {
+		if ctx.Err() != nil {
+			break
+		}
 		if err := s.validateIPType(origin.RecordType, ip); err != nil {
 			log.Printf("Invalid IP %s for record type %s: %v", ip, origin.RecordType, err)
 			failures = append(failures, notifier.HealthCheckFailure{Priority: level.Priority, IP: ip, Reason: err.Error()})
 			continue
 		}
 		start := time.Now()
-		if err := checker.Check(ip); err != nil {
+		if err := healthcheck.CheckContext(ctx, checker, ip); err != nil {
 			log.Printf("Health probe failed origin=%s ip=%s priority=%d: %v", origin.Name, ip, level.Priority, err)
 			failures = append(failures, notifier.HealthCheckFailure{Priority: level.Priority, IP: ip, Reason: err.Error()})
 			continue
@@ -612,11 +673,7 @@ func (s *Service) runOriginCheck(ctx context.Context, origin config.OriginConfig
 	if err != nil {
 		return fmt.Errorf("failed to create health checker for %s: %w", origin.Name, err)
 	}
-	if origin.RecordType == recordTypeCNAME {
-		return s.checkCNAMEOrigin(ctx, origin, checker)
-	}
-	s.checkOrigin(ctx, origin, checker)
-	return nil
+	return s.reconcileOrigin(ctx, origin, checker)
 }
 
 func (s *Service) RunOneShot(ctx context.Context) error {
@@ -649,16 +706,4 @@ func (s *Service) RunOneShot(ctx context.Context) error {
 
 	log.Println("One-shot health check completed")
 	return nil
-}
-
-func (s *Service) writeIPRecords(ctx context.Context, origin config.OriginConfig, client cloudflare.DNSClientInterface, values []string) bool {
-	if s.config.DryRun {
-		log.Printf("Dry run: would update %s (%s) to %v", origin.Name, origin.RecordType, values)
-		return false
-	}
-	if err := client.ReplaceRecords(ctx, origin.Name, origin.RecordType, values); err != nil {
-		log.Printf("Failed to update DNS records for %s: %v", origin.Name, err)
-		return false
-	}
-	return true
 }

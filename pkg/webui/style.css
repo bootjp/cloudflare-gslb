@@ -1,0 +1,39 @@
+:root {
+  color-scheme: light;
+  font: 15px/1.5 system-ui, sans-serif;
+  color: #192b32;
+  background: #f1f5f5;
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+main { max-width: 880px; margin: auto; padding: clamp(20px, 5vw, 56px) 20px; }
+header { border-bottom: 1px solid #cbd7d9; margin-bottom: 24px; padding-bottom: 18px; }
+.brand { color: #176254; font-weight: 700; }
+h1 { font-size: clamp(30px, 5vw, 46px); margin: 4px 0 10px; }
+h2 { margin: 0; font-size: 20px; overflow-wrap: anywhere; }
+p { margin: 0; }
+header > p:last-child, .metadata { color: #485d64; }
+section { background: #fff; border: 1px solid #cbd7d9; border-radius: 12px; padding: clamp(14px, 4vw, 24px); margin-bottom: 18px; }
+.heading, .actions, .targets, .moves { display: flex; flex-wrap: wrap; gap: 8px; }
+.heading { justify-content: space-between; align-items: start; }
+.mode { border-radius: 20px; background: #eef2f2; padding: 4px 10px; font-size: 13px; }
+.override { background: #e1f4eb; color: #125342; }
+.notice { background: #fff5d9; padding: 12px 16px; margin: 14px 0; border-radius: 8px; }
+ol { list-style-position: inside; margin: 18px 0; padding: 0; }
+li { position: relative; background: #f5f8f8; padding: 12px; border-radius: 8px; margin: 8px 0; }
+li::marker { font-weight: 700; color: #176254; }
+.group { display: inline-flex; gap: 6px 12px; flex-wrap: wrap; vertical-align: top; max-width: 88%; }
+code { overflow-wrap: anywhere; }
+.moves { margin: 8px 0 0 20px; }
+button { font: inherit; background: #fff; border: 1px solid #a4b9bb; color: #192b32; border-radius: 6px; padding: 6px 12px; cursor: pointer; }
+button:focus-visible { outline: 3px solid #005fba; outline-offset: 2px; }
+button:hover:not(:disabled) { border-color: #176254; }
+.primary { background: #176254; color: #fff; border-color: #176254; }
+button:disabled { opacity: .48; cursor: default; }
+.actions:empty { display: none; }
+
+.targets { flex-direction: column; align-items: flex-start; }
+.target { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.target button { font-size: 13px; padding: 2px 7px; }
+.pause, .paused { color: #8e2921; }
+.paused { background: #ffe9e6; padding: 2px 7px; border-radius: 4px; font-size: 13px; }

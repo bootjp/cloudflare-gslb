@@ -3,10 +3,14 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"log"
+	"os/signal"
+	"syscall"
 
 	"github.com/bootjp/cloudflare-gslb/config"
 	"github.com/bootjp/cloudflare-gslb/pkg/gslb"
+	"github.com/bootjp/cloudflare-gslb/pkg/priority"
 )
 
 func main() {
@@ -14,23 +18,44 @@ func main() {
 	dryRun := flag.Bool("dry-run", false, "Probe without updating DNS or sending failover notifications")
 	flag.Parse()
 
-	cfg, err := config.LoadConfig(*configPath)
-	if err != nil {
-		log.Fatalf("Failed to load config: %v", err)
+	if err := run(*configPath, *dryRun); err != nil {
+		log.Fatal(err)
 	}
+}
 
-	cfg.DryRun = cfg.DryRun || *dryRun
-	service, err := gslb.NewService(cfg)
+func run(path string, dryRun bool) error {
+	cfg, err := config.LoadConfig(path)
 	if err != nil {
-		log.Fatalf("Failed to create GSLB service: %v", err)
+		return fmt.Errorf("load config: %w", err)
+	}
+	cfg.DryRun = cfg.DryRun || dryRun
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	// Let a second interrupt use the default signal behavior while the first
+	// cancels the active checks and closes the priority store.
+	restore := context.AfterFunc(ctx, stop)
+	defer func() {
+		restore()
+		stop()
+	}()
+
+	store, records, err := priority.OpenConfigured(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	if store != nil {
+		defer func() { _ = store.Close() }()
+	}
+	service, err := gslb.NewServiceWithPriorities(cfg, store, records)
+	if err != nil {
+		return fmt.Errorf("create GSLB service: %w", err)
 	}
 
 	log.Println("Running one-shot health check...")
-	ctx := context.Background()
 
 	if err := service.RunOneShot(ctx); err != nil {
-		log.Fatalf("Health check failed: %v", err)
+		return fmt.Errorf("health check failed: %w", err)
 	}
 
 	log.Println("One-shot health check completed successfully")
+	return nil
 }

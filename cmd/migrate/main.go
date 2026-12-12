@@ -21,6 +21,7 @@ type migrateOrigin struct {
 }
 
 type migrateConfig struct {
+	SharedPriorities   bool                        `json:"shared_priorities,omitempty"`
 	CloudflareAPIToken string                      `json:"cloudflare_api_token"`
 	CloudflareZoneIDs  []config.ZoneConfig         `json:"cloudflare_zones"`
 	CheckInterval      int                         `json:"check_interval_seconds"`
@@ -52,6 +53,7 @@ func main() {
 	}
 
 	out := migrateConfig{
+		SharedPriorities:   cfg.SharedPriorities,
 		CloudflareAPIToken: cfg.CloudflareAPIToken,
 		CloudflareZoneIDs:  cfg.CloudflareZoneIDs,
 		CheckInterval:      int(cfg.CheckInterval / time.Second),

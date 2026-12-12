@@ -486,6 +486,85 @@ This is useful for:
 - Kubernetes CronJobs
 - Testing configuration
 
+### Web UI for maintenance
+
+Set `shared_priorities: true` at the top level of your YAML configuration
+(`"shared_priorities": true` in JSON). Set `GSLB_POSTGRES_DSN` in the daemon
+and every oneshot job that manages the same records. Use the same PostgreSQL
+database and schema, and the same record and candidate configuration, for
+all instances. Create the database and its target schema first. On startup,
+the application creates or migrates `gslb_priority_overrides` and creates
+`gslb_withdrawn_cnames` when needed. The database role needs permission to
+create and migrate the tables and to select, insert, and update their rows. Use a connection string such as
+`postgres://gslb@db.example.net/gslb?sslmode=verify-full&connect_timeout=5`,
+providing any credentials through your deployment's secret store.
+
+Start the daemon with the Web UI:
+
+```bash
+./gslb -config config.yaml -web-listen 127.0.0.1:8080
+```
+
+Open `http://127.0.0.1:8080`. Without OAuth, the UI allows only local access.
+If a scheduler already runs oneshot, run the UI by itself:
+
+```bash
+./gslb -config config.yaml -web-listen 127.0.0.1:8080 -web-only
+./cloudflare-gslb-oneshot -config config.yaml
+```
+
+Use the up and down buttons to reorder A and AAAA groups or CNAME candidates,
+then save. The next health check uses the saved order and selects the first
+healthy group even if `return_to_priority` is false. Each IP group retains
+its round robin behavior. Resetting restores the configuration file's order
+and `return_to_priority` behavior. With `return_to_priority: false`, a
+healthy current group may stay selected after a reset. To move traffic
+back first, put the desired group at the top, save, and let a check switch DNS
+before resetting.
+
+Use **一時停止** next to an individual IP address or CNAME destination to
+exclude it from selection, and **再開** to make it eligible again. Pausing
+takes effect when the next DNS check reconciles the record. If no healthy
+replacement is available, the check withdraws the paused value anyway. This
+can leave the name without a record of that type until a healthy candidate
+becomes eligible. Cached DNS answers and existing connections can still be
+used by clients. Pauses survive priority resets and process restarts.
+Once GSLB attempts to withdraw a CNAME for maintenance, it retains permission
+to recreate that record if it disappears while still configured. That covers
+a Cloudflare deletion that takes effect after the candidate has resumed.
+Upgrade all daemon and oneshot instances that manage these records before
+using pauses.
+
+PostgreSQL serializes saves and checks for the same record. With shared
+priorities enabled, a check verifies its database transaction before each
+Cloudflare write and cancels its requests when it detects a lost transaction.
+Cloudflare may already have accepted a request that was in flight when the
+transaction was lost; the next check reconciles its result. PostgreSQL can
+also commit a change before its response times out. If the UI reports that a
+save could not be confirmed, reload the page to see the stored state.
+
+If a saved order no longer matches the configured groups, reset the order in
+the UI. With no paused targets, health checks and failover for that record
+stop until the order is reset. If targets are paused, checks continue with
+the configured order and keep those targets excluded.
+
+#### Optional GitHub OAuth
+
+Register a GitHub OAuth App with the Web UI URL as its homepage and
+`https://gslb.example.net/auth/github/callback` as its authorization
+callback URL. Set these variables on the web process:
+
+- `GSLB_GITHUB_CLIENT_ID`
+- `GSLB_GITHUB_CLIENT_SECRET`
+- `GSLB_GITHUB_CALLBACK_URL` with the exact registered callback URL
+- `GSLB_GITHUB_ALLOWED_IDS` with comma-separated numeric GitHub account IDs
+  (for example, use `gh api user --jq .id` to find your own ID)
+
+For remote use, serve the UI through an HTTPS reverse proxy that preserves
+the public Host header. A local OAuth callback can use HTTP on a loopback
+address. The application uses GitHub only to verify the operator's identity
+and keeps its own eight-hour session cookie.
+
 ### Docker Usage
 
 The application is available as Docker images for both continuous and one-shot modes:
