@@ -232,8 +232,7 @@ func (s *Service) checkOrigin(ctx context.Context, origin config.OriginConfig, c
 	if origin.RecordType == recordTypeCNAME {
 		return s.checkCNAMEOrigin(ctx, origin, checker)
 	}
-	s.checkIPOrigin(ctx, origin, checker)
-	return context.Cause(ctx)
+	return s.checkIPCandidates(ctx, origin, checker, nil)
 }
 
 func recordKey(origin config.OriginConfig) [3]string {
@@ -269,18 +268,13 @@ func (s *Service) reconcileOrigin(ctx context.Context, origin config.OriginConfi
 	return nil
 }
 
-func (s *Service) checkIPOrigin(ctx context.Context, origin config.OriginConfig, checker healthcheck.Checker) {
-	s.checkIPCandidates(ctx, origin, checker, nil)
-}
-
-func (s *Service) checkIPCandidates(ctx context.Context, origin config.OriginConfig, checker healthcheck.Checker, paused func(string) bool) {
-
+func (s *Service) checkIPCandidates(ctx context.Context, origin config.OriginConfig, checker healthcheck.Checker, paused func(string) bool) error {
 	log.Printf("Checking origin: %s (%s)", origin.Name, origin.RecordType)
 
 	priorityLevels := origin.EffectivePriorityLevels()
 	if len(priorityLevels) == 0 {
 		log.Printf("No priority levels configured for %s", origin.Name)
-		return
+		return nil
 	}
 	priorityLevels = sortPriorityLevels(priorityLevels)
 	maxPriority := priorityLevels[0].Priority
@@ -289,8 +283,7 @@ func (s *Service) checkIPCandidates(ctx context.Context, origin config.OriginCon
 
 	records, err := dnsClient.GetDNSRecords(ctx, origin.Name, origin.RecordType)
 	if err != nil {
-		log.Printf("Failed to get DNS records for %s: %v", origin.Name, err)
-		return
+		return fmt.Errorf("read DNS records for %s: %w", origin.Name, err)
 	}
 
 	originKey := fmt.Sprintf("%s-%s-%s", origin.ZoneName, origin.Name, origin.RecordType)
@@ -301,29 +294,33 @@ func (s *Service) checkIPCandidates(ctx context.Context, origin config.OriginCon
 	currentPriority, currentPrioritySet := currentIPPriority(priorityLevels, currentIPs, status, paused)
 
 	selectedPriority, selectedIPs, failures, ok := s.selectPriorityLevel(ctx, origin, checker, priorityLevels, currentPriority, currentPrioritySet)
-	if ctx.Err() != nil {
-		return
+	if err := context.Cause(ctx); err != nil {
+		return err
 	}
 	if !ok {
 		log.Printf("No healthy IPs available for %s", origin.Name)
 		s.updateOriginStatus(originKey, currentPriority, currentIPs, currentPrioritySet)
-		return
+		return nil
 	}
 
 	selectedIPs = s.filterValidIPs(origin.RecordType, selectedIPs)
 	if len(selectedIPs) == 0 {
 		log.Printf("No valid IPs available for %s (%s)", origin.Name, origin.RecordType)
 		s.updateOriginStatus(originKey, currentPriority, currentIPs, currentPrioritySet)
-		return
+		return nil
 	}
 
 	if sameIPSet(currentIPs, selectedIPs) {
 		s.updateOriginStatus(originKey, selectedPriority, selectedIPs, true)
-		return
+		return nil
 	}
 
-	if !s.writeIPRecords(ctx, origin, dnsClient, selectedIPs) {
-		return
+	if s.config.DryRun {
+		log.Printf("Dry run: would update %s (%s) to %v", origin.Name, origin.RecordType, selectedIPs)
+		return nil
+	}
+	if err := dnsClient.ReplaceRecords(ctx, origin.Name, origin.RecordType, selectedIPs); err != nil {
+		return fmt.Errorf("update DNS records for %s: %w", origin.Name, err)
 	}
 
 	s.updateOriginStatus(originKey, selectedPriority, selectedIPs, true)
@@ -334,6 +331,7 @@ func (s *Service) checkIPCandidates(ctx context.Context, origin config.OriginCon
 
 	failures = failuresForChange(failures, currentIPs, selectedIPs, currentPriority, selectedPriority)
 	s.sendNotifications(origin, currentIPs, selectedIPs, reason, isPriorityIP, isFailoverIP, currentPriority, selectedPriority, maxPriority, failures)
+	return nil
 }
 
 func currentIPPriority(levels []config.PriorityLevel, currentIPs []string, status *OriginStatus, paused func(string) bool) (int, bool) {
@@ -708,16 +706,4 @@ func (s *Service) RunOneShot(ctx context.Context) error {
 
 	log.Println("One-shot health check completed")
 	return nil
-}
-
-func (s *Service) writeIPRecords(ctx context.Context, origin config.OriginConfig, client cloudflare.DNSClientInterface, values []string) bool {
-	if s.config.DryRun {
-		log.Printf("Dry run: would update %s (%s) to %v", origin.Name, origin.RecordType, values)
-		return false
-	}
-	if err := client.ReplaceRecords(ctx, origin.Name, origin.RecordType, values); err != nil {
-		log.Printf("Failed to update DNS records for %s: %v", origin.Name, err)
-		return false
-	}
-	return true
 }

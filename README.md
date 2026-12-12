@@ -492,10 +492,10 @@ Set `shared_priorities: true` at the top level of your YAML configuration
 (`"shared_priorities": true` in JSON). Set `GSLB_POSTGRES_DSN` in the daemon
 and every oneshot job that manages the same records. Use the same PostgreSQL
 database and schema, and the same record and candidate configuration, for
-all instances. The application creates `gslb_priority_overrides` on startup.
-The same schema also stores which CNAMEs were withdrawn for maintenance.
-The database role needs permission to create and migrate the tables and to
-select, insert, update, and delete their rows. Use a connection string such as
+all instances. Create the database and its target schema first. On startup,
+the application creates or migrates `gslb_priority_overrides` and creates
+`gslb_withdrawn_cnames` when needed. The database role needs permission to
+create and migrate the tables and to select, insert, and update their rows. Use a connection string such as
 `postgres://gslb@db.example.net/gslb?sslmode=verify-full&connect_timeout=5`,
 providing any credentials through your deployment's secret store.
 
@@ -529,6 +529,9 @@ replacement is available, the check withdraws the paused value anyway. This
 can leave the name without a record of that type until a healthy candidate
 becomes eligible. Cached DNS answers and existing connections can still be
 used by clients. Pauses survive priority resets and process restarts.
+Once GSLB attempts to withdraw a CNAME for maintenance, it retains permission
+to recreate that record if it disappears while still configured. That covers
+a Cloudflare deletion that takes effect after the candidate has resumed.
 Upgrade all daemon and oneshot instances that manage these records before
 using pauses.
 

@@ -23,9 +23,9 @@ func (s *Service) checkCNAMEOrigin(ctx context.Context, origin config.OriginConf
 }
 
 type cnameMaintenance struct {
-	paused    priority.State
-	withdrawn bool
-	mark      func(context.Context, bool) error
+	paused           priority.State
+	recoverMissing   bool
+	registerRecovery func(context.Context) error
 }
 
 func (s *Service) checkCNAMEWithMaintenance(ctx context.Context, origin config.OriginConfig, checker healthcheck.Checker, maintenance cnameMaintenance) error {
@@ -47,7 +47,7 @@ func (s *Service) checkCNAMEWithMaintenance(ctx context.Context, origin config.O
 		return s.handleNoCNAME(ctx, origin, client, state, maintenance, err)
 	}
 	target := config.CanonicalDNSName(selected.Target)
-	if err := s.applyCNAME(ctx, origin, client, state, target, maintenance); err != nil {
+	if err := s.applyCNAME(ctx, origin, client, state, target); err != nil {
 		return s.handleCNAMEWriteError(ctx, origin, client, state, maintenance, err)
 	}
 	if target == current || s.config.DryRun {
@@ -65,7 +65,7 @@ func (s *Service) handleNoCNAME(ctx context.Context, origin config.OriginConfig,
 	if maintenance.paused.IsPaused(recordTypeCNAME, state.target) {
 		return s.withdrawCNAME(ctx, origin, client, state, maintenance)
 	}
-	if maintenance.withdrawn && !state.set {
+	if maintenance.recoverMissing && !state.set {
 		return nil
 	}
 	return probeErr
@@ -78,20 +78,15 @@ func (s *Service) handleCNAMEWriteError(ctx context.Context, origin config.Origi
 	return writeErr
 }
 
-func (s *Service) applyCNAME(ctx context.Context, origin config.OriginConfig, client cloudflare.DNSClientInterface, state cnameState, target string, maintenance cnameMaintenance) error {
+func (s *Service) applyCNAME(ctx context.Context, origin config.OriginConfig, client cloudflare.DNSClientInterface, state cnameState, target string) error {
+	if target == state.target {
+		return nil
+	}
 	if s.config.DryRun {
 		log.Printf("Dry run: would select CNAME target %s for %s", target, origin.Name)
 		return nil
 	}
-	if target != state.target {
-		if err := replaceCNAME(ctx, origin, client, state, target); err != nil {
-			return err
-		}
-	}
-	if maintenance.withdrawn {
-		return maintenance.mark(ctx, false)
-	}
-	return nil
+	return replaceCNAME(ctx, origin, client, state, target)
 }
 
 func replaceCNAME(ctx context.Context, origin config.OriginConfig, client cloudflare.DNSClientInterface, state cnameState, target string) error {
@@ -116,7 +111,7 @@ func (s *Service) withdrawCNAME(ctx context.Context, origin config.OriginConfig,
 	if err := confirmCNAMEState(ctx, client, origin, state); err != nil {
 		return err
 	}
-	if err := maintenance.mark(ctx, true); err != nil {
+	if err := maintenance.registerRecovery(ctx); err != nil {
 		return err
 	}
 	if err := client.DeleteDNSRecord(ctx, state.recordID); err != nil {
@@ -157,7 +152,7 @@ func (s *Service) readCNAMEState(ctx context.Context, origin config.OriginConfig
 	if err != nil {
 		return cnameState{}, fmt.Errorf("read current CNAME: %w", err)
 	}
-	if len(records) == 0 && (s.config.DryRun || maintenance.withdrawn) {
+	if len(records) == 0 && (s.config.DryRun || maintenance.recoverMissing) {
 		return cnameState{}, nil
 	}
 	if len(records) != 1 {

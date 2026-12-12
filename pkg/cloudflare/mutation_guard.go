@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"sync/atomic"
+	"time"
 
 	"github.com/cloudflare/cloudflare-go/v7/option"
 )
@@ -32,6 +33,10 @@ func newMutationHTTPClient(base http.RoundTripper) *http.Client {
 		transport.TLSClientConfig.NextProtos = []string{"http/1.1"}
 	}
 	transport.DisableKeepAlives = true
+	if transport.ResponseHeaderTimeout == 0 {
+		// Supplying our own client bypasses the Cloudflare SDK default.
+		transport.ResponseHeaderTimeout = 10 * time.Minute
+	}
 	return &http.Client{
 		Transport: transport,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {

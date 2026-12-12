@@ -1,7 +1,9 @@
 package healthcheck
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"fmt"
 	"net"
@@ -9,6 +11,7 @@ import (
 	"net/http/httptrace"
 	"net/url"
 	"os"
+	"sync/atomic"
 	"time"
 
 	"github.com/bootjp/cloudflare-gslb/config"
@@ -161,6 +164,8 @@ func setProbeHeaders(req *http.Request, headers map[string]string) {
 	}
 }
 
+var icmpSequence atomic.Uint32
+
 type IcmpChecker struct {
 	Timeout time.Duration
 }
@@ -195,42 +200,52 @@ func (i *IcmpChecker) CheckContext(parent context.Context, ip string) error {
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
 
-	msg := icmp.Message{
-		Type: getICMPType(protocol),
-		Code: 0,
-		Body: &icmp.Echo{
-			ID:   os.Getpid() & 0xffff,
-			Seq:  1,
-			Data: []byte("PING"),
-		},
+	echo := &icmp.Echo{
+		ID:   os.Getpid() & 0xffff,
+		Seq:  int(icmpSequence.Add(1) & 0xffff),
+		Data: []byte(rand.Text()),
 	}
-
+	msg := icmp.Message{Type: getICMPType(protocol), Body: echo}
 	binMsg, err := msg.Marshal(nil)
 	if err != nil {
 		return errors.WithStack(err)
 	}
-
-	if _, err := conn.WriteTo(binMsg, &net.IPAddr{IP: net.ParseIP(ip)}); err != nil {
+	target := net.ParseIP(ip)
+	if _, err := conn.WriteTo(binMsg, &net.IPAddr{IP: target}); err != nil {
 		return errors.WithStack(errors.Join(ctx.Err(), err))
 	}
+	return waitForICMPEcho(ctx, conn, protocol, target, echo)
+}
 
+type icmpReader interface {
+	ReadFrom([]byte) (int, net.Addr, error)
+}
+
+func waitForICMPEcho(ctx context.Context, conn icmpReader, protocol int, target net.IP, probe *icmp.Echo) error {
 	reply := make([]byte, 1500)
-
-	n, _, err := conn.ReadFrom(reply)
-	if err != nil {
-		return errors.WithStack(errors.Join(ctx.Err(), err))
+	for ctx.Err() == nil {
+		n, from, err := conn.ReadFrom(reply)
+		if err != nil {
+			return errors.WithStack(errors.Join(ctx.Err(), err))
+		}
+		source, ok := from.(*net.IPAddr)
+		if !ok || !source.IP.Equal(target) {
+			continue
+		}
+		if matchesICMPEcho(protocol, reply[:n], probe) {
+			return ctx.Err()
+		}
 	}
+	return ctx.Err()
+}
 
-	parsedMsg, err := icmp.ParseMessage(protocol, reply[:n])
-	if err != nil {
-		return errors.WithStack(err)
+func matchesICMPEcho(protocol int, reply []byte, probe *icmp.Echo) bool {
+	msg, err := icmp.ParseMessage(protocol, reply)
+	if err != nil || msg.Type != getICMPEchoReplyType(protocol) || msg.Code != 0 {
+		return false
 	}
-
-	if parsedMsg.Type != getICMPEchoReplyType(protocol) {
-		return errors.WithStack(ErrUnexpectedICMPType)
-	}
-
-	return nil
+	echo, ok := msg.Body.(*icmp.Echo)
+	return ok && echo.ID == probe.ID && echo.Seq == probe.Seq && bytes.Equal(echo.Data, probe.Data)
 }
 
 func isIPv6(ip string) bool {

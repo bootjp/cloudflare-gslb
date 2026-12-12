@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	cf "github.com/cloudflare/cloudflare-go/v7"
 	"github.com/cloudflare/cloudflare-go/v7/option"
@@ -163,6 +164,10 @@ func TestGuardedDNSClientUsesFreshHTTP1Connections(t *testing.T) {
 	defer server.Close()
 
 	client := newMutationHTTPClient(server.Client().Transport)
+	transport, ok := client.Transport.(*http.Transport)
+	if !ok || transport.ResponseHeaderTimeout != 10*time.Minute {
+		t.Fatalf("guarded client lost the SDK's response header timeout: %#v", client.Transport)
+	}
 	for range 2 {
 		req, err := http.NewRequestWithContext(context.Background(), http.MethodDelete, server.URL, nil)
 		if err != nil {

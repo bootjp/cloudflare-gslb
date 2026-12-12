@@ -14,14 +14,14 @@ import (
 
 func (s *Service) checkMaintenance(ctx context.Context, record priority.Record, origin config.OriginConfig, state priority.State, checker healthcheck.Checker) error {
 	if origin.RecordType == recordTypeCNAME {
-		withdrawn, err := s.priorityStore.CNAMEWithdrawn(ctx, record)
+		recoverMissing, err := s.priorityStore.CanRestoreCNAME(ctx, record)
 		if err != nil {
 			return err
 		}
 		return s.checkCNAMEWithMaintenance(ctx, origin, checker, cnameMaintenance{
-			paused: state, withdrawn: withdrawn,
-			mark: func(ctx context.Context, withdrawn bool) error {
-				return s.priorityStore.SetCNAMEWithdrawn(ctx, record, withdrawn)
+			paused: state, recoverMissing: recoverMissing,
+			registerRecovery: func(ctx context.Context) error {
+				return s.priorityStore.RegisterCNAMERecovery(ctx, record)
 			},
 		})
 	}
@@ -42,16 +42,16 @@ func (s *Service) checkIPWithMaintenance(ctx context.Context, origin config.Orig
 	}
 	// Prefer a healthy replacement before withdrawing anything. Even if every
 	// replacement is unhealthy or DNS replacement fails, remove paused values.
-	s.checkIPCandidates(ctx, origin, checker, paused)
+	replacementErr := s.checkIPCandidates(ctx, origin, checker, paused)
 	if err := context.Cause(ctx); err != nil {
-		return err
+		return errors.Join(replacementErr, err)
 	}
 	client := s.getDNSClientForOrigin(origin)
 	records, err := client.GetDNSRecords(ctx, origin.Name, origin.RecordType)
 	if err != nil {
-		return err
+		return errors.Join(replacementErr, err)
 	}
-	var failures []error
+	failures := []error{replacementErr}
 	for _, record := range records {
 		if !paused(record.Content) {
 			continue

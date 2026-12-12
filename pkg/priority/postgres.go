@@ -11,7 +11,8 @@ import (
 	"time"
 
 	"github.com/bootjp/cloudflare-gslb/config"
-	_ "github.com/lib/pq"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
 )
 
 const databaseEnv = "GSLB_POSTGRES_DSN"
@@ -44,10 +45,11 @@ func OpenConfigured(ctx context.Context, cfg *config.Config) (*Store, []Record, 
 }
 
 func Open(ctx context.Context, dsn string) (*Store, error) {
-	db, err := sql.Open("postgres", dsn)
+	cfg, err := pgx.ParseConfig(dsn)
 	if err != nil {
 		return nil, errors.New("invalid PostgreSQL connection configuration")
 	}
+	db := openPostgresDB(cfg)
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	if err := initialize(ctx, db); err != nil {
@@ -55,6 +57,13 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 		return nil, errors.New("could not connect to PostgreSQL or initialize the priority table")
 	}
 	return &Store{db: db}, nil
+}
+
+func openPostgresDB(cfg *pgx.ConnConfig) *sql.DB {
+	// The default socket-deadline watcher interrupts the original I/O even
+	// when the server is unreachable and pgx discards the failed session.
+	cfg.DefaultQueryExecMode = pgx.QueryExecModeExec
+	return stdlib.OpenDB(*cfg)
 }
 
 func initialize(ctx context.Context, db *sql.DB) error {
@@ -73,7 +82,7 @@ func initialize(ctx context.Context, db *sql.DB) error {
 			revision bigint NOT NULL DEFAULT 0,
 			fingerprint text NOT NULL DEFAULT '',
 			group_order jsonb NOT NULL DEFAULT 'null',
- paused_targets jsonb NOT NULL DEFAULT '[]'
+			paused_targets jsonb NOT NULL DEFAULT '[]'
 		)`); err != nil {
 		return err
 	}
@@ -137,6 +146,12 @@ func (s *Store) Read(ctx context.Context, record Record) (State, error) {
 // WithOrder supplies the locked order, a context cancelled if the DB session
 // is lost, and a guard that callers must run immediately before a DNS write.
 func (s *Store) WithOrder(ctx context.Context, record Record, check func(context.Context, State, func(context.Context) error) error) error {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	return s.withOrder(ctx, record, ticker.C, check)
+}
+
+func (s *Store) withOrder(ctx context.Context, record Record, ticks <-chan time.Time, check func(context.Context, State, func(context.Context) error) error) error {
 	return s.withLockedRecord(ctx, record, func(tx *sql.Tx, state State) error {
 		checkCtx, cancel := context.WithCancelCause(ctx)
 		defer cancel(nil)
@@ -153,27 +168,25 @@ func (s *Store) WithOrder(ctx context.Context, record Record, check func(context
 			}
 			return context.Cause(checkCtx)
 		}
-		err := checkWhileLocked(checkCtx, guard, func() error {
+		err := checkWhileLocked(checkCtx, ticks, guard, func() error {
 			return check(checkCtx, state, guard)
 		})
 		return errors.Join(err, context.Cause(checkCtx))
 	})
 }
 
-func checkWhileLocked(ctx context.Context, guard func(context.Context) error, check func() error) error {
+func checkWhileLocked(ctx context.Context, ticks <-chan time.Time, guard func(context.Context) error, check func() error) error {
 	stop := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		ticker := time.NewTicker(time.Second)
-		defer ticker.Stop()
 		for {
 			select {
 			case <-stop:
 				return
 			case <-ctx.Done():
 				return
-			case <-ticker.C:
+			case <-ticks:
 				if guard(ctx) != nil {
 					return
 				}
@@ -243,21 +256,17 @@ func (s *Store) SetPaused(ctx context.Context, record Record, revision int64, ta
 	})
 }
 
-// These writes are committed separately from the record lock. The marker must
-// survive a crash between deleting a managed CNAME and finishing its check.
-func (s *Store) SetCNAMEWithdrawn(ctx context.Context, record Record, withdrawn bool) error {
-	if withdrawn {
-		_, err := s.db.ExecContext(ctx, `INSERT INTO gslb_withdrawn_cnames VALUES ($1) ON CONFLICT DO NOTHING`, record.ID)
-		return err
-	}
-	_, err := s.db.ExecContext(ctx, `DELETE FROM gslb_withdrawn_cnames WHERE record_id = $1`, record.ID)
+// RegisterCNAMERecovery retains proof that GSLB attempted to withdraw the
+// managed CNAME. A DELETE accepted by Cloudflare can take effect after resume.
+func (s *Store) RegisterCNAMERecovery(ctx context.Context, record Record) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO gslb_withdrawn_cnames VALUES ($1) ON CONFLICT DO NOTHING`, record.ID)
 	return err
 }
 
-func (s *Store) CNAMEWithdrawn(ctx context.Context, record Record) (bool, error) {
-	var withdrawn bool
-	err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM gslb_withdrawn_cnames WHERE record_id = $1)`, record.ID).Scan(&withdrawn)
-	return withdrawn, err
+func (s *Store) CanRestoreCNAME(ctx context.Context, record Record) (bool, error) {
+	var registered bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM gslb_withdrawn_cnames WHERE record_id = $1)`, record.ID).Scan(&registered)
+	return registered, err
 }
 
 func (s *Store) withLockedRecord(ctx context.Context, record Record, action func(*sql.Tx, State) error) error {

@@ -14,6 +14,7 @@ import (
 
 	"github.com/bootjp/cloudflare-gslb/config"
 	hcmock "github.com/bootjp/cloudflare-gslb/pkg/healthcheck/mock"
+	"github.com/bootjp/cloudflare-gslb/pkg/notifier"
 	"github.com/bootjp/cloudflare-gslb/pkg/priority"
 	"github.com/bootjp/cloudflare-gslb/pkg/webui"
 	"github.com/cloudflare/cloudflare-go/v7/dns"
@@ -147,6 +148,44 @@ func TestWebPriorityReachesDNSCheck(t *testing.T) {
 	updatePause("resume")
 	if err := s.reconcileOrigin(ctx, origin, checker); err != nil || current != origin.CNAMETargets[0].Target {
 		t.Fatalf("withdrawn CNAME was not restored: %q, %v", current, err)
+	}
+	// Simulate a DELETE accepted by the provider whose result becomes visible
+	// only after the operator has resumed and a healthy CNAME was read again.
+	ambiguousDelete := errors.New("missing DELETE response")
+	current = backup.Target
+	dnsMock.DeleteDNSRecordFunc = func(context.Context, string) error { return ambiguousDelete }
+	updatePause("pause")
+	if err := s.reconcileOrigin(ctx, origin, failingAlternative); !errors.Is(err, ambiguousDelete) {
+		t.Fatalf("withdrawal did not report the ambiguous result: %v", err)
+	}
+	updatePause("resume")
+	if err := s.reconcileOrigin(ctx, origin, checker); err != nil || current != backup.Target {
+		t.Fatalf("resume should retain the still-published backup: %q, %v", current, err)
+	}
+	current = ""
+	events := make(chan notifier.FailoverEvent, 2)
+	s.notifiers = []notifier.Notifier{notifierFunc(func(_ context.Context, event notifier.FailoverEvent) error {
+		events <- event
+		return nil
+	})}
+	if err := s.reconcileOrigin(ctx, origin, checker); err != nil || current != origin.CNAMETargets[0].Target {
+		t.Fatalf("late deletion was not repaired: %q, %v", current, err)
+	}
+	select {
+	case event := <-events:
+		if event.NewIP != origin.CNAMETargets[0].Target {
+			t.Fatalf("unexpected restoration notification: %+v", event)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("restoration notification was not sent")
+	}
+	if err := s.reconcileOrigin(ctx, origin, checker); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case event := <-events:
+		t.Fatalf("restoration notification sent again: %+v", event)
+	case <-time.After(50 * time.Millisecond):
 	}
 	if err := checkStore.Close(); err != nil {
 		t.Fatal(err)

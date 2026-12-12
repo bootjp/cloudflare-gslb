@@ -46,8 +46,14 @@ func checkLostPostgresSession(t *testing.T, inFlight bool) {
 	ready := make(chan State, 1)
 	operatorSaved := make(chan struct{})
 	done := make(chan error, 1)
+	var ticks <-chan time.Time
+	if inFlight {
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+		ticks = ticker.C
+	}
 	go func() {
-		done <- worker.WithOrder(ctx, record, func(checkCtx context.Context, state State, guard func(context.Context) error) error {
+		done <- worker.withOrder(ctx, record, ticks, func(checkCtx context.Context, state State, guard func(context.Context) error) error {
 			ready <- state
 			select {
 			case <-operatorSaved:
@@ -65,6 +71,9 @@ func checkLostPostgresSession(t *testing.T, inFlight bool) {
 					t.Error("watchdog did not detect the lost lock")
 					return ctx.Err()
 				}
+			}
+			if checkCtx.Err() != nil {
+				t.Error("check was already cancelled before the write guard ran")
 			}
 			// A write that has not yet been sent must fail even if the
 			// periodic check has not noticed the lost lock yet.

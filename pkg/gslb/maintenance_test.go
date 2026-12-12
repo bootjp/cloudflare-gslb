@@ -3,6 +3,8 @@ package gslb
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/bootjp/cloudflare-gslb/config"
@@ -98,6 +100,44 @@ func TestPauseResumeWithEmptyDNSIgnoresPriorDaemonPriority(t *testing.T) {
 			})
 			if err := service.reconcileOrigin(ctx, origin, recovered); err != nil || current != primary {
 				t.Fatalf("DNS after resume = %q, error = %v; want %s", current, err, primary)
+			}
+		})
+	}
+}
+
+func TestPausedIPWithdrawalReportsReplacementAndDeletionErrors(t *testing.T) {
+	const paused = "192.0.2.1"
+	const healthy = "192.0.2.2"
+	for _, deleteFails := range []bool{false, true} {
+		t.Run(fmt.Sprintf("deleteFails=%t", deleteFails), func(t *testing.T) {
+			origin := config.OriginConfig{
+				Name: "www.example.com", ZoneName: "default", RecordType: "A",
+				PriorityFailoverIPs: []string{paused}, FailoverIPs: []string{healthy},
+			}
+			service, client := createTestService(origin)
+			client.GetDNSRecordsFunc = func(context.Context, string, string) ([]dns.RecordResponse, error) {
+				return []dns.RecordResponse{{ID: "paused", Content: paused}}, nil
+			}
+			replaceErr := errors.New("publish replacement failed")
+			client.ReplaceRecordsFunc = func(_ context.Context, _, _ string, values []string) error {
+				if !slices.Equal(values, []string{healthy}) {
+					t.Errorf("replacement IPs = %v", values)
+				}
+				return replaceErr
+			}
+			deleteErr := errors.New("delete paused IP failed")
+			deleted := false
+			client.DeleteDNSRecordFunc = func(_ context.Context, id string) error {
+				deleted = id == "paused"
+				if deleteFails {
+					return deleteErr
+				}
+				return nil
+			}
+			checker := hcmock.NewCheckerMock(func(string) error { return nil })
+			err := service.checkIPWithMaintenance(context.Background(), origin, checker, priority.State{Paused: []string{paused}})
+			if !deleted || !errors.Is(err, replaceErr) || errors.Is(err, deleteErr) != deleteFails {
+				t.Fatalf("delete attempted=%t, errors=%v", deleted, err)
 			}
 		})
 	}
